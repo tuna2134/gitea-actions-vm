@@ -86,7 +86,8 @@ Usage:
   gitea-actions-vm <command> [flags] [arguments]
 
 Commands:
-  run        Run the pool controller: keep GAV_POOL_SIZE runner VMs warm,
+  run        Run the pool controller (on-demand by default; GAV_POOL_MODE=pool
+             keeps each profile's poolSize VMs warm),
              replace each one after its single job finishes.
   serve      Run the controller together with the management API and the
              statically exported Next.js UI (bind GAV_HTTP_ADDR).
@@ -107,11 +108,12 @@ The most important ones:
   GAV_IP_RANGE                 addresses handed out to VMs
   GAV_IP_GATEWAY, GAV_IP_DNS   default route and resolvers
   GAV_DHCP                     use DHCP instead of the static IP range
-  GAV_BASE_IMAGE               local cloud image (qcow2) to upload
-  GAV_POOL_SIZE                number of warm runner VMs (default 1)
+  GAV_BASE_IMAGE               (optional) initial catalog seed image
+  GAV_POOL_SIZE                (optional) initial default profile size
+  GAV_MAX_VMS                  global VM limit (UI can change it)
   GAV_GITEA_URL                Gitea URL used by the in-VM runner
   GAV_RUNNER_REGISTRATION_TOKEN  Gitea runner registration token
-  GAV_RUNNER_LABELS            runner labels, e.g. ubuntu-24.04:host
+  GAV_RUNNER_LABELS            (optional) initial profile labels; the UI manages profiles
   GAV_HTTP_ADDR                serve: listen address (default 127.0.0.1:8080)
   GAV_UI_DIR                   serve: directory of the exported Next.js UI
                                (default ui/out)
@@ -176,8 +178,8 @@ func cmdRun(args []string) error {
 	}
 	defer manager.Close()
 
-	if cfg.PoolSize == 0 {
-		logger.Warn("GAV_POOL_SIZE is 0: no VMs will be created")
+	if len(manager.Catalog().Snapshot().Profiles) == 0 {
+		logger.Warn("no profiles are configured; add an image and label profile with `gitea-actions-vm serve`")
 	}
 	if !cfg.RunnerEnabled() && !cfg.JobEnabled() {
 		logger.Warn("neither a Gitea runner nor GAV_JOB_SCRIPT is configured; VMs will idle until GAV_MAX_LIFETIME")

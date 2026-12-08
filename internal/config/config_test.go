@@ -40,6 +40,23 @@ func validEnv(t *testing.T) {
 	t.Setenv("GAV_BRIDGE", "br0")
 }
 
+func TestUIOnlyConfig(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.BaseImage != "" {
+		t.Errorf("BaseImage = %q", cfg.BaseImage)
+	}
+	if cfg.IPRange != "" || cfg.IPCIDR != "" || cfg.IPGateway != "" {
+		t.Errorf("unexpected IP defaults: %+v", cfg)
+	}
+	if cfg.Network != DefaultNetwork {
+		t.Errorf("Network = %q", cfg.Network)
+	}
+}
+
 func TestDHCPConfig(t *testing.T) {
 	validEnv(t)
 	t.Setenv("GAV_DHCP", "true")

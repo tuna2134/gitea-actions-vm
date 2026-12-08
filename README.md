@@ -47,8 +47,7 @@ cloud-init の NoCloud シードは
 - **ephemeral runner**（`register --ephemeral`）を使うため、1 台の VM は
   1 ジョブしか受信しません。ジョブ割り当て時にランナー資格情報は失効します。
 - **IP レンジ・DHCP・ブリッジ**をラベル（プロファイル）ごとに UI で指定できます
-  （`GAV_BRIDGE` / `GAV_NETWORK`、`GAV_IP_CIDR` / `GAV_IP_RANGE` /
-  `GAV_IP_GATEWAY` / `GAV_IP_DNS` / `GAV_IP_EXCLUDE`）。
+  （グローバル既定として `GAV_BRIDGE` / `GAV_NETWORK` / `GAV_IP_*` も利用可能）。
 - ストレージはすべて libvirt 管理:
   base image は volume としてアップロードし、VM ごとのディスクは
   backing store 付き qcow2 volume を `StorageVol.Resize` で拡張、
@@ -94,52 +93,65 @@ $ make vet
 $ sudo install -m 0755 bin/gitea-actions-vm /usr/local/bin/   # 任意
 ```
 
-## クイックスタート（ブリッジ）
+## クイックスタート（Web UI）
 
-既存のホストブリッジ（例: `br0`）に VM を接続し、`br0` のセグメントから
-静的 IP を割り当てる例です。
+管理 UI でイメージとラベル設定を登録するため、環境変数は最小限で済みます。
+cloud image だけはホストに用意してください（UI でパスを指定します）。
 
 ```bash
-# cloud image を用意
+# cloud image を用意（UI でこのパスを登録）
 sudo curl -fL -o /var/lib/libvirt/images/noble-server-cloudimg-amd64.img \
   https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
 
+export GAV_STATE_DIR=/var/lib/gitea-actions-vm
+export GAV_STORAGE_POOL=gitea-actions-vm
+export GAV_STORAGE_DIR=/var/lib/libvirt/images/gitea-actions-vm
+
+export GAV_GITEA_URL=https://gitea.example.com
+export GAV_RUNNER_REGISTRATION_TOKEN='<Gitea の登録トークン>'
+export GAV_GITEA_WEBHOOK_SECRET='<ランダムな文字列>'
+
+# 任意: GAV_HTTP_TOKEN / GAV_NETWORK / GAV_OSINFO_DB など
+gitea-actions-vm doctor
+gitea-actions-vm serve        # http://127.0.0.1:8080
+```
+
+ブラウザで管理画面を開き、次の順に設定します。
+
+1. **イメージ** →「イメージを追加」
+   - パス: `/var/lib/libvirt/images/noble-server-cloudimg-amd64.img`
+   - OS ID: `ubuntu24.04`
+   - 追加パッケージ: 必要なら `git, nodejs` など
+2. **ラベル設定** →「ラベル設定を追加」
+   - Gitea ラベル: `ubuntu-24.04`
+   - ブリッジ: 使うホストブリッジ（例 `br0`）。libvirt ネットワークなら空欄
+   - IP CIDR / レンジ / ゲートウェイ: そのブリッジのセグメント
+   - または「DHCP を使う」を有効化
+3. Gitea に `workflow_job` webhook を登録（[Gitea webhook の設定](#gitea-webhook-の設定オンデマンドモード)）
+
+以降は `runs-on` をプロファイルのラベルに合わせて push するだけです。
+VM はジョブが queued になるまで起動しません。
+
+![管理 UI](docs/management-ui.png)
+
+### 初期カタログを環境変数で作る場合（任意）
+
+CLI だけで運用する場合や、初回起動時に `default` プロファイルを自動作成したい場合は、
+次の環境変数も使えます。**一度カタログができると UI の設定が優先** です。
+
+```bash
 export GAV_BRIDGE=br0
 export GAV_IP_CIDR=10.20.0.0/24
 export GAV_IP_RANGE=10.20.0.100-10.20.0.199
 export GAV_IP_GATEWAY=10.20.0.1
-export GAV_IP_DNS=10.20.0.1
 export GAV_BASE_IMAGE=/var/lib/libvirt/images/noble-server-cloudimg-amd64.img
 export GAV_OS_ID=ubuntu24.04
-export GAV_POOL_MODE=on-demand     # ジョブ開始時に VM を作成（既定）
+export GAV_RUNNER_LABELS='ubuntu-24.04:host'
+export GAV_POOL_MODE=on-demand
 export GAV_MAX_VMS=2
 
-export GAV_GITEA_URL=https://gitea.example.com
-export GAV_RUNNER_REGISTRATION_TOKEN='<Gitea の登録トークン>'
-export GAV_RUNNER_LABELS='ubuntu-24.04:host,ubuntu-latest:host'
-export GAV_SSH_KEY_FILE="$HOME/.ssh/id_ed25519.pub"   # 任意（デバッグ用）
-
-gitea-actions-vm doctor     # 環境チェック
-gitea-actions-vm run        # 常駐（Ctrl-C で停止。VM は残ります）
+gitea-actions-vm run
 ```
-
-ワークフロー側:
-
-```yaml
-name: CI
-on: [push]
-jobs:
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: make test
-```
-
-初回起動時は `GAV_RUNNER_LABELS` から `default` プロファイルが作られます。
-以降は管理 UI の「ラベル設定」でプロファイルを追加・編集してください
-（`runs-on` はプロファイルのラベルと一致させます）。ジョブは VM 内で
-**host モード**（`ubuntu-24.04:host`）で実行されます。
 
 ### ブリッジについて
 
@@ -163,9 +175,10 @@ $ virsh net-start default     # 既に active なら不要
 $ virsh net-list --all
 ```
 
-## クイックスタート（libvirt ネットワーク）
+## （任意）libvirt ネットワークで初期カタログを作る
 
 ホストブリッジを用意したくない場合は、libvirt の NAT ネットワークを使えます。
+以下の環境変数は初期カタログのシードです（UI で設定する場合は不要）。
 
 ```bash
 export GAV_NETWORK=default
@@ -261,10 +274,11 @@ volume としてアップロードし、読み取り専用の virtio ディス�
 ## 環境変数
 
 `GAV_` 接頭辞の環境変数で設定します。
-静的 IP を使う場合は `GAV_IP_CIDR`・`GAV_IP_RANGE`・`GAV_IP_GATEWAY` が必須です。
-`GAV_DHCP=true` にすると IP 設定は不要になります（プロファイル単位でも指定可）。
-`GAV_BASE_IMAGE` は **カタログがまだ無いとき** の初期イメージとして必要です
-（カタログ作成後は UI/API でイメージを管理します）。
+
+**Web UI を使う場合、イメージ・プロファイル・ブリッジ・IP レンジ・DHCP・
+モード・最大 VM 数は UI で管理できます。** 必須なのは libvirt/ストレージと
+Gitea 接続設定だけです。以下の表の初期カタログ用変数は、CLI だけで運用する場合や
+初回起動時に `default` プロファイルを作る場合の任意設定です。
 
 ### libvirt / ストレージ
 
@@ -277,7 +291,7 @@ volume としてアップロードし、読み取り専用の virtio ディス�
 | `GAV_STORAGE_DIR` | `/var/lib/libvirt/images/gitea-actions-vm` | プールのターゲットディレクトリ |
 | `GAV_DOMAIN_PREFIX` | `gav` | ドメイン名の接頭辞（`gav-xxxxxxxx`） |
 | `GAV_DOMAIN_TYPE` | `kvm` | `kvm` または `qemu` |
-| `GAV_BASE_IMAGE` | 初回のみ | 初期カタログに登録する qcow2 cloud image パス |
+| `GAV_BASE_IMAGE` | （空） | 初期カタログに登録する qcow2 cloud image パス。UI で追加する場合は不要 |
 | `GAV_OSINFO_DB` | 自動検出 | osinfo-db のディレクトリ（`/usr/share/osinfo` など） |
 | `GAV_OS_ID` | `ubuntu24.04` | 初期カタログの osinfo short-id（例: `debian12`） |
 | `GAV_ARCH` | ホスト | ゲストアーキテクチャ（`amd64` / `arm64` など） |
@@ -292,9 +306,9 @@ volume としてアップロードし、読み取り専用の virtio ディス�
 | `GAV_BRIDGE` | （空） | 既定のホストブリッジ。プロファイルの `bridge` が設定されていればそちらが優先 |
 | `GAV_NETWORK` | `default` | `GAV_BRIDGE` が空のときに使う libvirt ネットワーク名 |
 | `GAV_DHCP` | `false` | グローバル既定を DHCP にする。プロファイルの `dhcp` で個別に上書き可 |
-| `GAV_IP_CIDR` | 静的利用時は必須 | VM が属する IPv4 サブネット（例 `10.20.0.0/24`）。プロファイルで上書き可 |
-| `GAV_IP_RANGE` | 静的利用時は必須 | 割り当てる IP の範囲（`10.20.0.100-10.20.0.199`、または CIDR）。プロファイルで上書き可 |
-| `GAV_IP_GATEWAY` | 静的利用時は必須 | デフォルトゲートウェイ。プロファイルで上書き可 |
+| `GAV_IP_CIDR` | （空） | グローバル既定の IPv4 サブネット（例 `10.20.0.0/24`）。プロファイルで上書き可 |
+| `GAV_IP_RANGE` | （空） | グローバル既定の IP 範囲（`10.20.0.100-10.20.0.199`）。プロファイルで上書き可 |
+| `GAV_IP_GATEWAY` | （空） | グローバル既定のデフォルトゲートウェイ。プロファイルで上書き可 |
 | `GAV_IP_DNS` | ゲートウェイ | DNS サーバ（カンマ区切り）。プロファイルで上書き可 |
 | `GAV_IP_EXCLUDE` | （空） | 割り当て禁止 IP（カンマ区切り） |
 | `GAV_MAC_PREFIX` | `52:54:00` | MAC の先頭 3 オクテット |
@@ -310,9 +324,9 @@ MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `GAV_POOL_MODE` | `on-demand` | `on-demand`（ジョブ開始時に作成・完了で削除）または `pool`（常時 `poolSize` 台） |
+| `GAV_POOL_MODE` | `on-demand` | 初期設定。UI の「スケジューリング」で変更可（`on-demand` / `pool`） |
 | `GAV_MAX_VMS` | `10` | 同時に存在できる VM の最大数（0 で無制限）。UI の「設定」からも変更可 |
-| `GAV_POOL_SIZE` | `1` | 初期 `default` プロファイルの VM 台数（カタログ作成後は各プロファイルのプールサイズを使用） |
+| `GAV_POOL_SIZE` | `1` | 初期 `default` プロファイルの台数のみ。UI 使用時は不要 |
 | `GAV_RECONCILE_INTERVAL` | `5s` | 監視・補充の間隔 |
 | `GAV_MAX_LIFETIME` | `6h` | VM の最大寿命。超えたらジョブ中でも回収 |
 | `GAV_SHUTDOWN_GRACE` | `60s` | 削除時の ACPI shutdown 待ち時間 |
@@ -324,7 +338,7 @@ MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 
 | `GAV_GITEA_URL` | （空） | Gitea の URL。設定すると VM 内でランナーを起動 |
 | `GAV_GITEA_WEBHOOK_SECRET` | （空） | `workflow_job` webhook の HMAC-SHA256 シークレット。空だと署名検証なし |
 | `GAV_RUNNER_REGISTRATION_TOKEN` | （空） | 登録トークン。`GITEA_RUNNER_REGISTRATION_TOKEN` も可 |
-| `GAV_RUNNER_LABELS` | （空） | 初期 `default` プロファイルのラベル。カタログ作成後はプロファイルで管理 |
+| `GAV_RUNNER_LABELS` | （空） | 初期 `default` プロファイルのラベルのみ。UI 使用時は不要 |
 | `GAV_RUNNER_VERSION` | `5.2.0` | gitea-runner のバージョン（ダウンロード URL に使用） |
 | `GAV_RUNNER_DOWNLOAD_URL` | 自動生成 | バイナリの URL を明示指定 |
 | `GAV_RUNNER_SHA256` | （空） | ダウンロードしたバイナリの SHA-256（検証する場合） |
@@ -500,9 +514,10 @@ IP を静的に払い出しません。
 }
 ```
 
-- カタログが無い初回起動時は、`GAV_BASE_IMAGE` / `GAV_OS_ID` / `GAV_RUNNER_LABELS` /
-  `GAV_MEMORY_MB` / `GAV_VCPUS` / `GAV_DISK_GB` / `GAV_POOL_SIZE` から
-  `default` イメージ・プロファイルを作成します。
+- カタログが無い初回起動時、`GAV_BASE_IMAGE` が設定されていれば
+  `GAV_OS_ID` / `GAV_RUNNER_LABELS` / `GAV_MEMORY_MB` / `GAV_VCPUS` / `GAV_DISK_GB` /
+  `GAV_POOL_SIZE` から `default` イメージ・プロファイルを作成します。
+  `GAV_BASE_IMAGE` が空なら **空のカタログで起動** し、UI から追加できます。
 - 一度作成されたら UI/API の設定が優先です（環境変数は初期値のみ）。
 - プロファイルを削除しても既存 VM はすぐには消えません。ジョブ終了または
   `GAV_MAX_LIFETIME` で回収され、以降は新規作成されません。
@@ -655,13 +670,14 @@ $ sudo cp -r ui/out/. /usr/share/gitea-actions-vm/ui/
    ```
 5. ランナーが Gitea に現れない場合:
    - ゲストから `GAV_GITEA_URL` と `dl.gitea.com` に到達できるか
-   - `GAV_RUNNER_LABELS` が `runs-on` と一致しているか
+   - プロファイルのラベルが `runs-on` と一致しているか
    - 登録トークンのスコープ（インスタンス／組織／リポジトリ）
    - `gav render --only seed` で user-data を確認
 
 ## 制限事項
 
-- 1 台の VM は 1 ジョブのみ（ephemeral）。並列実行数は `GAV_POOL_SIZE` で決まります。
+- 1 台の VM は 1 ジョブのみ（ephemeral）。並列実行数は最大 VM 数
+  （UI / `GAV_MAX_VMS`）とプロファイルの同時実行上限で決まります。
 - ランナーは Docker コンテナではなく VM 内の host モードで動作します。
   Docker が必要なジョブは、あらかじめイメージ内に Docker を入れてください。
 - 静的 IP は IPv4 のみ。UEFI は使用せず BIOS で起動します。

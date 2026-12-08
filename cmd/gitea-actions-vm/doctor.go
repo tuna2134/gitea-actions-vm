@@ -60,6 +60,10 @@ func cmdDoctor(args []string) error {
 	db, dbPath, dbErr := osdb.Load(cfg.OSInfoDB)
 	if dbErr != nil {
 		add("osinfo database", false, dbErr.Error())
+	} else if cfg.BaseImage == "" {
+		// UI-managed catalogs are validated per image below; the default
+		// GAV_OS_ID is only a seed value.
+		add("osinfo database", true, dbPath)
 	} else if _, lookupErr := db.Lookup(cfg.OSID); lookupErr != nil {
 		add("osinfo database", false, fmt.Sprintf("%s does not contain %q: %v", dbPath, cfg.OSID, lookupErr))
 	} else {
@@ -67,11 +71,14 @@ func cmdDoctor(args []string) error {
 	}
 
 	// IP pool (the global default; profiles may override it).
-	if cfg.DHCP && cfg.IPRange == "" && cfg.IPCIDR == "" && cfg.IPGateway == "" {
-		add("ip pool", true, "DHCP (addresses assigned by the network)")
-	} else if alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude); err != nil {
-		add("ip pool", false, err.Error())
-	} else {
+	hasIP := cfg.IPRange != "" || cfg.IPCIDR != "" || cfg.IPGateway != ""
+	switch {
+	case hasIP:
+		alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude)
+		if err != nil {
+			add("ip pool", false, err.Error())
+			break
+		}
 		detail := fmt.Sprintf("%s, %d usable, gateway %s, dns %s",
 			cfg.IPRange, alloc.Usable(), alloc.Gateway(), strings.Join(cfg.DNS(), ","))
 		if alloc.Usable() < cfg.PoolSize {
@@ -79,6 +86,10 @@ func cmdDoctor(args []string) error {
 		} else {
 			add("ip pool", true, detail)
 		}
+	case cfg.DHCP:
+		add("ip pool", true, "DHCP (addresses assigned by the network)")
+	default:
+		add("ip pool", true, "no global static pool; profiles must provide IP/DHCP settings")
 	}
 
 	// Seed generation is pure Go; this proves go-diskfs can write an image.
@@ -132,6 +143,10 @@ func cmdDoctor(args []string) error {
 		add("storage pool", true, fmt.Sprintf("%s at %s", cfg.StoragePool, cfg.StorageDir))
 	}
 
+	if len(catalogSnapshot.Profiles) == 0 {
+		warn("catalog", "no profiles yet; add an image and label profile in the Web UI")
+	}
+
 	// Network attachment points: the global default plus per-profile bridges.
 	checkedBridges := map[string]bool{}
 	checkBridge := func(name, owner string) {
@@ -152,9 +167,20 @@ func cmdDoctor(args []string) error {
 			add(label, true, name)
 		}
 	}
-	if cfg.Bridge != "" {
+	needsGlobal := false
+	for _, profile := range catalogSnapshot.Profiles {
+		if profile.Bridge == "" {
+			needsGlobal = true
+			break
+		}
+	}
+	if len(catalogSnapshot.Profiles) == 0 {
+		add("network", true, "no profiles yet; configure bridge/network in the Web UI")
+	} else if !needsGlobal {
+		add("network", true, "all profiles provide their own bridge")
+	} else if cfg.Bridge != "" {
 		checkBridge(cfg.Bridge, "")
-	} else {
+	} else if cfg.Network != "" {
 		exists, err := manager.NetworkExists(cfg.Network)
 		if err != nil {
 			add("libvirt network", false, err.Error())
@@ -163,6 +189,8 @@ func cmdDoctor(args []string) error {
 		} else {
 			add("libvirt network", true, cfg.Network)
 		}
+	} else {
+		add("network", true, "no global network; profiles must provide a bridge or libvirt network")
 	}
 	for _, profile := range catalogSnapshot.Profiles {
 		checkBridge(profile.Bridge, profile.Name)

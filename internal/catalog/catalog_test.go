@@ -250,6 +250,23 @@ func TestUpdateSettings(t *testing.T) {
 	}
 }
 
+func TestDefaultEmptyCatalog(t *testing.T) {
+	cfg := testConfig()
+	cfg.BaseImage = ""
+	cfg.PoolMode = ModeOnDemand
+	cfg.MaxVMs = 5
+	cat := DefaultFromConfig(cfg)
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Images) != 0 || len(cat.Profiles) != 0 {
+		t.Fatalf("unexpected seed catalog: %+v", cat)
+	}
+	if cat.Mode != cfg.PoolMode || cat.MaxVMs != cfg.MaxVMs {
+		t.Fatalf("settings = %s/%d", cat.Mode, cat.MaxVMs)
+	}
+}
+
 func TestProfileBridge(t *testing.T) {
 	cat := DefaultFromConfig(testConfig())
 	cat.Profiles[0].Bridge = "br0"

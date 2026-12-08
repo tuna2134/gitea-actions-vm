@@ -37,6 +37,9 @@ func ResolveNetwork(cfg *config.Config, profile catalog.Profile) (ProfileNetwork
 	if net.Bridge != "" {
 		net.Network = ""
 	}
+	if net.Bridge == "" && net.Network == "" {
+		return ProfileNetwork{}, fmt.Errorf("profile %q: no bridge or libvirt network configured (set the profile bridge, GAV_BRIDGE or GAV_NETWORK)", profile.Name)
+	}
 
 	hasProfileIP := profile.IPCIDR != "" || profile.IPRange != "" || profile.IPGateway != ""
 	switch {

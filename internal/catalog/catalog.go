@@ -95,29 +95,35 @@ type Catalog struct {
 // DefaultFromConfig builds the catalog used on first start (or when
 // GAV_CATALOG_FILE does not exist) from the legacy environment variables.
 func DefaultFromConfig(cfg *config.Config) Catalog {
-	labels, _ := NormalizeLabels(cfg.RunnerLabels)
-	return Catalog{
+	cat := Catalog{
 		Version: Version,
 		Mode:    cfg.PoolMode,
 		MaxVMs:  cfg.MaxVMs,
-		Images: []Image{{
-			ID:   "default",
-			Name: cfg.OSID,
-			Path: cfg.BaseImage,
-			OSID: cfg.OSID,
-			Arch: cfg.ArchForOSInfo(),
-		}},
-		Profiles: []Profile{{
-			Name:     "default",
-			Labels:   labels,
-			DHCP:     cfg.DHCP,
-			ImageID:  "default",
-			VCPUs:    cfg.VCPUs,
-			MemoryMB: cfg.MemoryMB,
-			DiskGB:   cfg.DiskGB,
-			PoolSize: cfg.PoolSize,
-		}},
 	}
+	// The UI can create the first image/profile.  GAV_BASE_IMAGE only seeds a
+	// default catalog for CLI-only installations.
+	if strings.TrimSpace(cfg.BaseImage) == "" {
+		return cat
+	}
+	labels, _ := NormalizeLabels(cfg.RunnerLabels)
+	cat.Images = []Image{{
+		ID:   "default",
+		Name: cfg.OSID,
+		Path: cfg.BaseImage,
+		OSID: cfg.OSID,
+		Arch: cfg.ArchForOSInfo(),
+	}}
+	cat.Profiles = []Profile{{
+		Name:     "default",
+		Labels:   labels,
+		DHCP:     cfg.DHCP,
+		ImageID:  "default",
+		VCPUs:    cfg.VCPUs,
+		MemoryMB: cfg.MemoryMB,
+		DiskGB:   cfg.DiskGB,
+		PoolSize: cfg.PoolSize,
+	}}
+	return cat
 }
 
 // NormalizeLabels trims, deduplicates and expands runner labels.

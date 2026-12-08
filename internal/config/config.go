@@ -344,29 +344,18 @@ func (c *Config) validate() error {
 		bad("GAV_MAX_VMS must be zero (unlimited) or positive")
 	}
 
+	// Network and IP settings are optional global defaults.  Images,
+	// profiles, bridges and IP ranges can all be managed from the Web UI, so
+	// a fresh install can start with an empty catalog.
 	hasIP := c.IPRange != "" || c.IPCIDR != "" || c.IPGateway != ""
 	allIP := c.IPRange != "" && c.IPCIDR != "" && c.IPGateway != ""
 	if hasIP && !allIP {
 		bad("GAV_IP_RANGE, GAV_IP_CIDR and GAV_IP_GATEWAY must be set together")
 	}
-	if !c.DHCP && !allIP {
-		bad("GAV_IP_RANGE, GAV_IP_CIDR and GAV_IP_GATEWAY are required unless GAV_DHCP=true")
-	}
 	if allIP {
 		if _, err := ipam.NewAllocator(c.IPRange, c.IPCIDR, c.IPGateway, c.MACPrefix, c.IPExclude); err != nil {
 			bad("IP configuration: %v", err)
 		}
-	}
-
-	if c.Bridge == "" && c.Network == "" {
-		bad("either GAV_BRIDGE or GAV_NETWORK must be set")
-	}
-
-	// GAV_BASE_IMAGE seeds the first catalog image.  Once a catalog exists,
-	// images are managed through the UI/API and the variable is optional.
-	catalogExists := false
-	if _, err := os.Stat(c.CatalogFile); err == nil {
-		catalogExists = true
 	}
 
 	if c.RunnerEnabled() {
@@ -375,9 +364,6 @@ func (c *Config) validate() error {
 		}
 		if c.RegistrationToken == "" {
 			bad("GAV_GITEA_URL is set but no registration token was provided (GAV_RUNNER_REGISTRATION_TOKEN or GITEA_RUNNER_REGISTRATION_TOKEN)")
-		}
-		if len(c.RunnerLabels) == 0 && !catalogExists {
-			bad("GAV_RUNNER_LABELS is required when a runner is configured (for example ubuntu-24.04:host); with a catalog, labels come from profiles")
 		}
 		if c.RunnerDownloadURL == "" {
 			bad("could not derive a runner download URL; set GAV_RUNNER_DOWNLOAD_URL")
@@ -388,9 +374,6 @@ func (c *Config) validate() error {
 		if c.RunnerTimeout <= 0 {
 			bad("GAV_RUNNER_TIMEOUT must be positive")
 		}
-	}
-	if c.BaseImage == "" && !catalogExists {
-		bad("GAV_BASE_IMAGE is required (path to a cloud image) until a catalog exists")
 	}
 	if c.PoolSize > 0 && c.MaxLifetime <= 0 {
 		bad("GAV_MAX_LIFETIME must be positive")

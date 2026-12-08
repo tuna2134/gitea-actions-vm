@@ -44,30 +44,24 @@ $ make build
 $ make ui          # ui/out を生成（初回は npm ci が走ります）
 ```
 
-環境変数を設定します。ブリッジを使う場合の例です。
+Web UI でイメージとラベル設定を登録するため、環境変数は最小限で済みます。
 
 ```bash
-export GAV_BRIDGE=br0
-
-export GAV_IP_CIDR=10.20.0.0/24
-export GAV_IP_RANGE=10.20.0.100-10.20.0.199
-export GAV_IP_GATEWAY=10.20.0.1
-export GAV_IP_DNS=10.20.0.1
-# DHCP を使う場合は GAV_DHCP=true（上の IP 3 つは不要）
-
-export GAV_BASE_IMAGE=/var/lib/libvirt/images/noble-server-cloudimg-amd64.img
-export GAV_OS_ID=ubuntu24.04
-
-export GAV_POOL_MODE=on-demand      # 既定。ジョブ開始時に VM を作成
-export GAV_MAX_VMS=4                # 同時に存在できる VM の上限
+export GAV_STATE_DIR=/var/lib/gitea-actions-vm
+export GAV_STORAGE_POOL=gitea-actions-vm
+export GAV_STORAGE_DIR=/var/lib/libvirt/images/gitea-actions-vm
 
 export GAV_GITEA_URL=https://gitea.example.com
 export GAV_RUNNER_REGISTRATION_TOKEN='<Gitea の登録トークン>'
 export GAV_GITEA_WEBHOOK_SECRET='<ランダムな文字列>'
+
+# 任意: GAV_NETWORK=default / GAV_HTTP_TOKEN / GAV_OSINFO_DB
 ```
 
-`GAV_BRIDGE` の代わりに `GAV_NETWORK=default` で libvirt ネットワークも使えます。
-その場合、DHCP 範囲と `GAV_IP_RANGE` が重ならないようにしてください。
+イメージ・ブリッジ・IP レンジ・DHCP・モード・最大 VM 数は、起動後の
+「イメージ」「ラベル設定」「概要 → スケジューリング」で設定します。
+CLI だけで初期カタログを作りたい場合のみ、`GAV_BASE_IMAGE` / `GAV_OS_ID` /
+`GAV_RUNNER_LABELS` / `GAV_IP_*` などを環境変数で指定できます。
 
 環境を診断してから起動します。
 
