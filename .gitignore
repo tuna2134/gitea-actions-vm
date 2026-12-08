@@ -1,0 +1,7 @@
+/bin/
+/gitea-actions-vm
+*.test
+*.out
+.env
+/osinfo-db/
+.DS_Store

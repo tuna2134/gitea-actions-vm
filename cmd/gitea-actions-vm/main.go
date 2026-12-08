@@ -1,0 +1,535 @@
+// Command gitea-actions-vm runs Gitea Actions jobs in throwaway libvirt VMs.
+//
+// Each VM is created from a cloud image (uploaded to a libvirt storage pool
+// and resized as a qcow2 volume), boots with a cloud-init seed that assigns a
+// static IP address and attaches it to the configured bridge or libvirt
+// network, registers itself as an ephemeral single-job Gitea runner, and
+// powers itself off when that job is done.  The controller then deletes the
+// VM and its volumes and creates a replacement, keeping a warm pool.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"gitea-actions-vm/internal/cloudinit"
+	"gitea-actions-vm/internal/config"
+	"gitea-actions-vm/internal/ipam"
+	"gitea-actions-vm/internal/osdb"
+	"gitea-actions-vm/internal/pool"
+	"gitea-actions-vm/internal/seed"
+	"gitea-actions-vm/internal/vm"
+)
+
+// version is overridden with -ldflags "-X main.version=...".
+var version = "dev"
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return errors.New("missing command")
+	}
+	command, rest := args[0], args[1:]
+	switch command {
+	case "run":
+		return cmdRun(rest)
+	case "create":
+		return cmdCreate(rest)
+	case "list", "ls":
+		return cmdList(rest)
+	case "destroy", "delete", "rm":
+		return cmdDestroy(rest)
+	case "render":
+		return cmdRender(rest)
+	case "doctor":
+		return cmdDoctor(rest)
+	case "env":
+		return cmdEnv(rest)
+	case "version", "--version", "-v":
+		fmt.Printf("gitea-actions-vm %s\n", version)
+		return nil
+	case "help", "--help", "-h":
+		usage(os.Stdout)
+		return nil
+	}
+	usage(os.Stderr)
+	return fmt.Errorf("unknown command %q", command)
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintf(w, `gitea-actions-vm %s - run Gitea Actions jobs in ephemeral libvirt VMs
+
+Usage:
+  gitea-actions-vm <command> [flags] [arguments]
+
+Commands:
+  run        Run the pool controller: keep GAV_POOL_SIZE runner VMs warm,
+             replace each one after its single job finishes.
+  create     Create one runner VM now and print its address.
+  list       List the runner VMs this controller manages.
+  destroy    Destroy one VM (or --all) and delete its storage volumes.
+  render     Print the generated domain XML and cloud-init seed without
+             touching libvirt (useful for review and debugging).
+  doctor     Check libvirt, storage, osinfo-db and network configuration.
+  env        Print the effective configuration (secrets redacted).
+  version    Print the version.
+
+Everything is configured through environment variables; see README.md.
+The most important ones:
+
+  GAV_BRIDGE / GAV_NETWORK     where runner VMs are attached
+  GAV_IP_CIDR                  subnet of the runner VMs
+  GAV_IP_RANGE                 addresses handed out to VMs
+  GAV_IP_GATEWAY, GAV_IP_DNS   default route and resolvers
+  GAV_BASE_IMAGE               local cloud image (qcow2) to upload
+  GAV_POOL_SIZE                number of warm runner VMs (default 1)
+  GAV_GITEA_URL                Gitea URL used by the in-VM runner
+  GAV_RUNNER_REGISTRATION_TOKEN  Gitea runner registration token
+  GAV_RUNNER_LABELS            runner labels, e.g. ubuntu-24.04:host
+
+Examples:
+  GAV_BRIDGE=br0 GAV_IP_CIDR=10.20.0.0/24 \
+  GAV_IP_RANGE=10.20.0.100-10.20.0.199 GAV_IP_GATEWAY=10.20.0.1 \
+  GAV_BASE_IMAGE=/var/lib/libvirt/images/noble-server-cloudimg-amd64.img \
+  GAV_GITEA_URL=https://gitea.example.com \
+  GAV_RUNNER_REGISTRATION_TOKEN=... GAV_RUNNER_LABELS=ubuntu-24.04:host \
+  gitea-actions-vm run
+`, version)
+}
+
+func newLogger(level slog.Level) *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+}
+
+func loadConfig(levelOverride *string) (*config.Config, *slog.Logger, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, nil, err
+	}
+	if levelOverride != nil && strings.TrimSpace(*levelOverride) != "" {
+		switch strings.ToLower(strings.TrimSpace(*levelOverride)) {
+		case "debug":
+			cfg.LogLevel = slog.LevelDebug
+		case "info":
+			cfg.LogLevel = slog.LevelInfo
+		case "warn":
+			cfg.LogLevel = slog.LevelWarn
+		case "error":
+			cfg.LogLevel = slog.LevelError
+		default:
+			return nil, nil, fmt.Errorf("invalid --log-level %q", *levelOverride)
+		}
+	}
+	return cfg, newLogger(cfg.LogLevel), nil
+}
+
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	once := fs.Bool("once", false, "reconcile once and exit (leaves VMs running)")
+	logLevel := fs.String("log-level", "", "override GAV_LOG_LEVEL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, logger, err := loadConfig(logLevel)
+	if err != nil {
+		return err
+	}
+	manager, err := pool.New(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+
+	if cfg.PoolSize == 0 {
+		logger.Warn("GAV_POOL_SIZE is 0: no VMs will be created")
+	}
+	if !cfg.RunnerEnabled() && !cfg.JobEnabled() {
+		logger.Warn("neither a Gitea runner nor GAV_JOB_SCRIPT is configured; VMs will idle until GAV_MAX_LIFETIME")
+	}
+
+	ctx, stop := signalContext()
+	defer stop()
+
+	if *once {
+		if err := manager.Prepare(); err != nil {
+			return err
+		}
+		return manager.Reconcile(ctx)
+	}
+	return manager.Run(ctx)
+}
+
+func cmdCreate(args []string) error {
+	fs := flag.NewFlagSet("create", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	wait := fs.Bool("wait", false, "wait until SSH on port 22 accepts connections")
+	timeout := fs.Duration("timeout", 5*time.Minute, "how long --wait waits for SSH")
+	logLevel := fs.String("log-level", "", "override GAV_LOG_LEVEL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, logger, err := loadConfig(logLevel)
+	if err != nil {
+		return err
+	}
+	manager, err := pool.New(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+
+	ctx, stop := signalContext()
+	defer stop()
+
+	inst, err := manager.Create(ctx)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("name:     %s\n", inst.Name)
+	fmt.Printf("ip:       %s\n", inst.IP)
+	fmt.Printf("mac:      %s\n", inst.MAC)
+	fmt.Printf("gateway:  %s\n", inst.Gateway)
+	fmt.Printf("os:       %s\n", inst.OSID)
+	fmt.Printf("rootvol:  %s/%s\n", inst.Pool, inst.RootVolume)
+	fmt.Printf("seedvol:  %s/%s\n", inst.Pool, inst.SeedVolume)
+	fmt.Printf("ssh:      ssh %s@%s\n", cfg.RunnerUser, inst.IP)
+	fmt.Printf("console:  virsh console %s   (exit with Ctrl+]\n", inst.Name)
+
+	if *wait {
+		address := net.JoinHostPort(inst.IP, "22")
+		if err := waitForTCP(ctx, address, *timeout); err != nil {
+			return fmt.Errorf("waiting for %s: %w", address, err)
+		}
+		fmt.Printf("ssh is ready at %s\n", address)
+	}
+	return nil
+}
+
+func cmdList(args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "emit JSON")
+	logLevel := fs.String("log-level", "", "override GAV_LOG_LEVEL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, logger, err := loadConfig(logLevel)
+	if err != nil {
+		return err
+	}
+	manager, err := pool.New(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+
+	type row struct {
+		pool.Instance
+		State string `json:"state"`
+	}
+	rows := make([]row, 0)
+	for _, inst := range manager.Store().List() {
+		state, err := manager.InstanceState(inst.Name)
+		if err != nil {
+			if errors.Is(err, vm.ErrDomainNotFound) {
+				state = vm.StateAbsent
+			} else {
+				return err
+			}
+		}
+		rows = append(rows, row{Instance: inst, State: string(state)})
+	}
+
+	if *asJSON {
+		encoder := json.NewEncoder(os.Stdout)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(rows)
+	}
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tMAC\tOS\tRUNNER\tAGE")
+	for _, r := range rows {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+			r.Name, r.State, r.IP, r.MAC, r.OSID, r.Runner, r.AgeString())
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(tw, "(no runner VMs; start `gitea-actions-vm run` or `create`)")
+	}
+	return tw.Flush()
+}
+
+func cmdDestroy(args []string) error {
+	fs := flag.NewFlagSet("destroy", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	all := fs.Bool("all", false, "destroy every managed VM")
+	logLevel := fs.String("log-level", "", "override GAV_LOG_LEVEL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, logger, err := loadConfig(logLevel)
+	if err != nil {
+		return err
+	}
+	manager, err := pool.New(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+
+	ctx, stop := signalContext()
+	defer stop()
+
+	if *all {
+		if err := manager.DestroyAll(ctx); err != nil {
+			return err
+		}
+		fmt.Println("destroyed all managed runner VMs")
+		return nil
+	}
+
+	name := fs.Arg(0)
+	if name == "" {
+		return errors.New("usage: gitea-actions-vm destroy <name> | destroy --all")
+	}
+	if err := manager.Destroy(ctx, name); err != nil {
+		return err
+	}
+	fmt.Printf("destroyed %s\n", name)
+	return nil
+}
+
+func cmdRender(args []string) error {
+	fs := flag.NewFlagSet("render", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	showSecrets := fs.Bool("show-secrets", false, "do not redact the runner registration token")
+	only := fs.String("only", "all", "domain|seed|all")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	switch *only {
+	case "all", "domain", "seed":
+	default:
+		return fmt.Errorf("invalid --only %q (want all, domain or seed)", *only)
+	}
+
+	cfg, _, err := loadConfig(nil)
+	if err != nil {
+		return err
+	}
+	db, dbPath, err := osdb.Load(cfg.OSInfoDB)
+	if err != nil {
+		return err
+	}
+	alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude)
+	if err != nil {
+		return err
+	}
+	ip, err := alloc.Allocate(nil)
+	if err != nil {
+		return err
+	}
+	mac, err := alloc.MAC(ip)
+	if err != nil {
+		return err
+	}
+
+	const name = "gav-render"
+	spec := vm.Spec{
+		Name:        name,
+		UUID:        "00000000-0000-4000-8000-000000000000",
+		OSID:        cfg.OSID,
+		Arch:        cfg.ArchForOSInfo(),
+		DomainType:  cfg.DomainType,
+		Bridge:      cfg.Bridge,
+		Network:     cfg.Network,
+		NICModel:    cfg.NICModel,
+		MAC:         mac,
+		MTU:         cfg.MTU,
+		MemoryBytes: cfg.MemoryMB << 20,
+		VCPUs:       cfg.VCPUs,
+		DiskBytes:   cfg.DiskGB << 30,
+		StoragePool: cfg.StoragePool,
+		RootVolume:  name + "-root.qcow2",
+		SeedVolume:  name + "-seed.iso",
+		RootPath:    "/var/lib/libvirt/images/" + name + "-root.qcow2",
+		SeedPath:    "/var/lib/libvirt/images/" + name + "-seed.iso",
+	}
+	built, err := vm.Build(db, spec)
+	if err != nil {
+		return err
+	}
+
+	if *only == "all" || *only == "domain" {
+		fmt.Printf("# osinfo database: %s\n", dbPath)
+		fmt.Printf("# ip: %s  mac: %s  network: %s\n", ip, mac, cfg.NetworkDescription())
+		fmt.Println("=== domain.xml ===")
+		fmt.Print(built.XML)
+	}
+
+	if *only == "seed" || *only == "all" {
+		runner := pool.RunnerFromConfig(cfg)
+		if runner != nil && !*showSecrets {
+			runner.RegistrationToken = "REDACTED-TOKEN"
+		}
+		opts := &cloudinit.Options{
+			Hostname:      name,
+			InstanceID:    "gav-" + spec.UUID,
+			SSHKeys:       cfg.SSHAuthorizedKeys,
+			MAC:           mac,
+			Address:       alloc.AddressCIDR(ip),
+			Gateway:       cfg.IPGateway,
+			DNS:           cfg.DNS(),
+			MTU:           cfg.MTU,
+			RunnerSudo:    cfg.RunnerSudo,
+			DebugHold:     cfg.DebugHold,
+			Packages:      cfg.CloudInitPackages,
+			PackageUpdate: cfg.CloudInitPackageUpdate,
+		}
+		if cfg.JobEnabled() {
+			opts.JobScript = cfg.JobScriptContent
+		} else if runner != nil {
+			opts.Runner = runner
+		}
+		files, err := opts.Files()
+		if err != nil {
+			return err
+		}
+		for _, key := range []string{"meta-data", "network-config", "user-data"} {
+			fmt.Printf("=== %s ===\n", key)
+			data := files[key]
+			if !*showSecrets {
+				data = redact(data, cfg.RegistrationToken)
+			}
+			os.Stdout.Write(data)
+			if len(data) == 0 || data[len(data)-1] != '\n' {
+				fmt.Println()
+			}
+		}
+	}
+	return nil
+}
+
+func cmdEnv(args []string) error {
+	fs := flag.NewFlagSet("env", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	token := cfg.RegistrationToken
+	if token != "" {
+		token = redactString(token)
+	}
+	fmt.Printf(`GAV_LIBVIRT_URI=%s
+GAV_STATE_DIR=%s
+GAV_STORAGE_POOL=%s
+GAV_STORAGE_DIR=%s
+GAV_OS_ID=%s
+GAV_BASE_IMAGE=%s
+GAV_ARCH=%s
+GAV_BRIDGE=%s
+GAV_NETWORK=%s
+GAV_IP_CIDR=%s
+GAV_IP_RANGE=%s
+GAV_IP_GATEWAY=%s
+GAV_IP_DNS=%s
+GAV_MAC_PREFIX=%s
+GAV_POOL_SIZE=%d
+GAV_RECONCILE_INTERVAL=%s
+GAV_MAX_LIFETIME=%s
+GAV_RUNNER_LABELS=%s
+GAV_GITEA_URL=%s
+GAV_RUNNER_REGISTRATION_TOKEN=%s
+`,
+		cfg.LibvirtURI, cfg.StateDir, cfg.StoragePool, cfg.StorageDir,
+		cfg.OSID, cfg.BaseImage, cfg.Arch,
+		cfg.Bridge, cfg.Network, cfg.IPCIDR, cfg.IPRange, cfg.IPGateway,
+		strings.Join(cfg.DNS(), ","), cfg.MACPrefix,
+		cfg.PoolSize, cfg.ReconcileInterval, cfg.MaxLifetime,
+		strings.Join(cfg.RunnerLabels, ","), cfg.GiteaURL, token,
+	)
+	return nil
+}
+
+// waitForTCP polls addr until a TCP connection succeeds or timeout expires.
+func waitForTCP(ctx context.Context, addr string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		dialer := net.Dialer{Timeout: 3 * time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s: %w", timeout, lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func redact(data []byte, secret string) []byte {
+	if strings.TrimSpace(secret) == "" {
+		return data
+	}
+	return []byte(strings.ReplaceAll(string(data), secret, redactString(secret)))
+}
+
+func redactString(secret string) string {
+	if len(secret) <= 8 {
+		return "REDACTED"
+	}
+	return secret[:4] + "..." + secret[len(secret)-4:]
+}
+
+// sampleSeed builds a seed with dummy files; used by doctor.
+func sampleSeed() (int, error) {
+	files := map[string][]byte{
+		"meta-data":      []byte("instance-id: gav-doctor\nlocal-hostname: gav-doctor\n"),
+		"user-data":      []byte("#cloud-config\nhostname: gav-doctor\n"),
+		"network-config": []byte("version: 2\n"),
+	}
+	iso, err := seed.Build(files)
+	if err != nil {
+		return 0, err
+	}
+	return len(iso), nil
+}

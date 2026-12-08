@@ -1,0 +1,24 @@
+[Unit]
+Description=gitea-actions-vm runner VM controller
+Documentation=https://github.com/tuna2134/gitea-actions-vm
+After=libvirtd.service network-online.target
+Wants=network-online.target
+Requires=libvirtd.service
+
+[Service]
+Type=simple
+User=gitea-actions-vm
+Group=libvirt
+EnvironmentFile=/etc/gitea-actions-vm/env
+ExecStart=/usr/local/bin/gitea-actions-vm run
+Restart=on-failure
+RestartSec=10s
+# The controller keeps its state (state.json) here.
+StateDirectory=gitea-actions-vm
+StateDirectoryMode=0700
+# Existing VMs are left running on stop so their jobs can finish; the next
+# start adopts them.
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

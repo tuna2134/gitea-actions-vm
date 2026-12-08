@@ -1,0 +1,172 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"gitea-actions-vm/internal/ipam"
+	"gitea-actions-vm/internal/osdb"
+	"gitea-actions-vm/internal/pool"
+	"gitea-actions-vm/internal/storage"
+)
+
+type checkResult struct {
+	name    string
+	ok      bool
+	warning bool
+	detail  string
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, logger, err := loadConfig(nil)
+	if err != nil {
+		fmt.Printf("FAIL  configuration        %v\n", err)
+		return err
+	}
+
+	results := []checkResult{}
+	add := func(name string, ok bool, detail string) {
+		results = append(results, checkResult{name: name, ok: ok, detail: detail})
+	}
+	warn := func(name, detail string) {
+		results = append(results, checkResult{name: name, ok: true, warning: true, detail: detail})
+	}
+
+	add("configuration", true, fmt.Sprintf("os=%s network=%s", cfg.OSID, cfg.NetworkDescription()))
+
+	// The state directory must be writable by the controller (it holds
+	// state.json and nothing else).
+	if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil {
+		add("state directory", false, fmt.Sprintf("%s: %v", cfg.StateDir, err))
+	} else if probe, err := os.CreateTemp(cfg.StateDir, ".gav-probe-"); err != nil {
+		add("state directory", false, fmt.Sprintf("%s is not writable: %v", cfg.StateDir, err))
+	} else {
+		probe.Close()
+		os.Remove(probe.Name())
+		add("state directory", true, cfg.StateDir)
+	}
+
+	// osinfo database and the requested OS.
+	db, dbPath, dbErr := osdb.Load(cfg.OSInfoDB)
+	if dbErr != nil {
+		add("osinfo database", false, dbErr.Error())
+	} else if _, lookupErr := db.Lookup(cfg.OSID); lookupErr != nil {
+		add("osinfo database", false, fmt.Sprintf("%s does not contain %q: %v", dbPath, cfg.OSID, lookupErr))
+	} else {
+		add("osinfo database", true, fmt.Sprintf("%s (%s)", dbPath, cfg.OSID))
+	}
+
+	// Base image inspection (no upload).
+	if info, err := storage.InspectImage(cfg.BaseImage); err != nil {
+		add("base image", false, err.Error())
+	} else {
+		add("base image", true, fmt.Sprintf("%s (%s, virtual %s)", cfg.BaseImage, info.Format, humanBytes(info.VirtualSize)))
+	}
+
+	// IP pool.
+	if alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude); err != nil {
+		add("ip pool", false, err.Error())
+	} else {
+		detail := fmt.Sprintf("%s, %d usable, gateway %s, dns %s",
+			cfg.IPRange, alloc.Usable(), alloc.Gateway(), strings.Join(cfg.DNS(), ","))
+		if alloc.Usable() < cfg.PoolSize {
+			add("ip pool", false, detail+" (smaller than GAV_POOL_SIZE)")
+		} else {
+			add("ip pool", true, detail)
+		}
+	}
+
+	// Seed generation is pure Go; this proves go-diskfs can write an image.
+	if size, err := sampleSeed(); err != nil {
+		add("cloud-init seed", false, err.Error())
+	} else {
+		add("cloud-init seed", true, fmt.Sprintf("ISO9660 cidata image built (%d bytes)", size))
+	}
+
+	// libvirt connection and (via Prepare) the storage pool.
+	manager, err := pool.New(cfg, logger)
+	if err != nil {
+		add("libvirt", false, err.Error())
+		printChecks(results)
+		return errors.New("doctor found problems")
+	}
+	defer manager.Close()
+
+	if err := manager.Prepare(); err != nil {
+		add("libvirt", true, cfg.LibvirtURI)
+		add("storage pool", false, err.Error())
+	} else {
+		add("libvirt", true, cfg.LibvirtURI)
+		add("storage pool", true, fmt.Sprintf("%s at %s", cfg.StoragePool, cfg.StorageDir))
+	}
+
+	// Network attachment point.
+	if cfg.Bridge != "" {
+		link := filepath.Join("/sys/class/net", cfg.Bridge)
+		if _, err := os.Stat(link); err != nil {
+			add("bridge", false, fmt.Sprintf("host bridge %s does not exist", cfg.Bridge))
+		} else if _, err := os.Stat(filepath.Join(link, "bridge")); err != nil {
+			warn("bridge", fmt.Sprintf("%s exists but does not look like a Linux bridge", cfg.Bridge))
+		} else {
+			add("bridge", true, cfg.Bridge)
+		}
+	} else {
+		exists, err := manager.NetworkExists(cfg.Network)
+		if err != nil {
+			add("libvirt network", false, err.Error())
+		} else if !exists {
+			add("libvirt network", false, fmt.Sprintf("%q is not defined", cfg.Network))
+		} else {
+			add("libvirt network", true, cfg.Network)
+		}
+	}
+
+	printChecks(results)
+
+	for _, r := range results {
+		if !r.ok {
+			return errors.New("doctor found problems")
+		}
+	}
+	return nil
+}
+
+func printChecks(results []checkResult) {
+	for _, r := range results {
+		status := "PASS"
+		switch {
+		case !r.ok:
+			status = "FAIL"
+		case r.warning:
+			status = "WARN"
+		}
+		fmt.Printf("%-5s %-18s %s\n", status, r.name, r.detail)
+	}
+}
+
+func humanBytes(value uint64) string {
+	const (
+		miB = 1 << 20
+		giB = 1 << 30
+		tiB = 1 << 40
+	)
+	switch {
+	case value >= tiB:
+		return fmt.Sprintf("%.1fTiB", float64(value)/float64(tiB))
+	case value >= giB:
+		return fmt.Sprintf("%.1fGiB", float64(value)/float64(giB))
+	case value >= miB:
+		return fmt.Sprintf("%.0fMiB", float64(value)/float64(miB))
+	}
+	return fmt.Sprintf("%dB", value)
+}
