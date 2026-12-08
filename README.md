@@ -41,6 +41,9 @@ cloud-init の NoCloud シードは
 - **1 ジョブ 1 VM**。既定のオンデマンドモードでは、Gitea でジョブが queued に
   なった時点で VM を作成し、ジョブ完了（webhook）で必ず削除します。
 - **最大 VM 数**（`GAV_MAX_VMS` / UI）で同時に存在する VM を制限できます。
+
+> スクリーンショット付きのセットアップ・操作用ガイドは
+> [docs/usage.md](docs/usage.md) を参照してください。
 - **ephemeral runner**（`register --ephemeral`）を使うため、1 台の VM は
   1 ジョブしか受信しません。ジョブ割り当て時にランナー資格情報は失効します。
 - **IP アドレス割り当てとブリッジを環境変数で指定**できます

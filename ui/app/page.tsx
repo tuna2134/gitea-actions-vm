@@ -1254,9 +1254,10 @@ export default function Page() {
                   onChange={(event) => setImageDraft({ ...imageDraft, packages: event.target.value })}
                 />
                 <FormHelperText>
-                  カンマ区切り。OS ごとにパッケージ名が異なる場合に指定します（例: Debian/Ubuntu は
-                  `nodejs`、RHEL 系は `nodejs`、Alpine は `nodejs`、ディストリごとに `git-core` など）。
-                  空欄なら `GAV_CLOUD_INIT_PACKAGES` の既定値（git, nodejs）を使います。
+                  カンマ区切り。OS ごとにパッケージ名が異なる場合に指定します
+                  （例: Debian/Ubuntu は `libvirt-dev`、RHEL/Fedora は `libvirt-devel`、
+                  `libssl-dev` / `openssl-devel` など）。空欄なら
+                  `GAV_CLOUD_INIT_PACKAGES` の既定値（git, nodejs）を使います。
                 </FormHelperText>
               </FormControl>
             </SimpleGrid>
