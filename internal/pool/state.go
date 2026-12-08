@@ -25,6 +25,15 @@ type Instance struct {
 	PrefixLen  int       `json:"prefix_len"`
 	Gateway    string    `json:"gateway"`
 	OSID       string    `json:"os_id"`
+	JobID      int64     `json:"job_id,omitempty"`
+	RunID      int64     `json:"run_id,omitempty"`
+	Repo       string    `json:"repo,omitempty"`
+	ImageID    string    `json:"image_id,omitempty"`
+	Profile    string    `json:"profile,omitempty"`
+	Labels     []string  `json:"labels,omitempty"`
+	VCPUs      int       `json:"vcpus,omitempty"`
+	MemoryMB   uint64    `json:"memory_mb,omitempty"`
+	DiskGB     uint64    `json:"disk_gb,omitempty"`
 	Pool       string    `json:"storage_pool"`
 	RootVolume string    `json:"root_volume"`
 	SeedVolume string    `json:"seed_volume"`
@@ -52,6 +61,7 @@ type stateFile struct {
 	Version   int                 `json:"version"`
 	UpdatedAt time.Time           `json:"updated_at"`
 	Instances map[string]Instance `json:"instances"`
+	Pending   []JobRequest        `json:"pending,omitempty"`
 }
 
 // Store owns the on-disk state file.
@@ -128,6 +138,46 @@ func (s *Store) List() []Instance {
 		return out[i].CreatedAt.Before(out[j].CreatedAt)
 	})
 	return out
+}
+
+// Pending returns a copy of the queued job requests in arrival order.
+func (s *Store) Pending() []JobRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]JobRequest(nil), s.state.Pending...)
+}
+
+// AddPending appends a queued job unless its ID is already queued.
+func (s *Store) AddPending(job JobRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pending := range s.state.Pending {
+		if pending.ID == job.ID {
+			return nil
+		}
+	}
+	s.state.Pending = append(s.state.Pending, job)
+	return s.saveLocked()
+}
+
+// RemovePending drops a queued job by ID.
+func (s *Store) RemovePending(jobID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.state.Pending[:0]
+	removed := false
+	for _, pending := range s.state.Pending {
+		if pending.ID == jobID {
+			removed = true
+			continue
+		}
+		kept = append(kept, pending)
+	}
+	if !removed {
+		return nil
+	}
+	s.state.Pending = kept
+	return s.saveLocked()
 }
 
 // Len returns the number of tracked instances.

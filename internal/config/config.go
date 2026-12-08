@@ -52,6 +52,10 @@ const (
 	DefaultRunnerInstallDir  = "/usr/local/bin"
 	DefaultRunnerTimeout     = 3 * time.Hour
 	DefaultLogLevel          = "info"
+	DefaultPoolMode          = "on-demand"
+	DefaultMaxVMs            = 10
+	DefaultHTTPAddr          = "127.0.0.1:8080"
+	DefaultUIDir             = "ui/out"
 )
 
 // Config is the fully parsed and validated runtime configuration.
@@ -59,6 +63,7 @@ type Config struct {
 	// libvirt connection and storage.
 	LibvirtURI   string
 	StateDir     string
+	CatalogFile  string
 	StoragePool  string
 	StorageDir   string
 	DomainPrefix string
@@ -84,7 +89,12 @@ type Config struct {
 	NICModel  string
 	MTU       int
 
-	// Pool behaviour.
+	// Scheduling behaviour.
+	PoolMode string
+	MaxVMs   int
+
+	// Pool behaviour (only used in pool mode, or as the first profile's
+	// seed value).
 	PoolSize          int
 	ReconcileInterval time.Duration
 	MaxLifetime       time.Duration
@@ -92,6 +102,7 @@ type Config struct {
 
 	// Gitea Actions runner provisioned inside each VM.
 	GiteaURL           string
+	GiteaWebhookSecret string
 	RegistrationToken  string
 	RunnerLabels       []string
 	RunnerVersion      string
@@ -111,6 +122,11 @@ type Config struct {
 	RunnerDisableCache bool
 	RunnerInsecure     bool
 	RunnerWorkDir      string
+	// Management UI / HTTP API (serve command).
+	HTTPAddr  string
+	UIDir     string
+	HTTPToken string
+
 	// CloudInitPackages are installed by cloud-init before the runner starts.
 	CloudInitPackages      []string
 	CloudInitPackageUpdate bool
@@ -128,34 +144,41 @@ func Load() (*Config, error) {
 	fail := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
 	cfg := &Config{
-		LibvirtURI:        envString("GAV_LIBVIRT_URI", DefaultLibvirtURI),
-		StateDir:          envString("GAV_STATE_DIR", DefaultStateDir),
-		StoragePool:       envString("GAV_STORAGE_POOL", DefaultStoragePool),
-		StorageDir:        envString("GAV_STORAGE_DIR", DefaultStorageDir),
-		DomainPrefix:      envString("GAV_DOMAIN_PREFIX", DefaultDomainPrefix),
-		DomainType:        envString("GAV_DOMAIN_TYPE", DefaultDomainType),
-		OSInfoDB:          os.Getenv("GAV_OSINFO_DB"),
-		OSID:              envString("GAV_OS_ID", DefaultOSID),
-		Arch:              envString("GAV_ARCH", ""),
-		BaseImage:         os.Getenv("GAV_BASE_IMAGE"),
-		Bridge:            strings.TrimSpace(os.Getenv("GAV_BRIDGE")),
-		Network:           envString("GAV_NETWORK", DefaultNetwork),
-		IPRange:           strings.TrimSpace(os.Getenv("GAV_IP_RANGE")),
-		IPCIDR:            strings.TrimSpace(os.Getenv("GAV_IP_CIDR")),
-		IPGateway:         strings.TrimSpace(os.Getenv("GAV_IP_GATEWAY")),
-		MACPrefix:         envString("GAV_MAC_PREFIX", DefaultMACPrefix),
-		NICModel:          strings.TrimSpace(os.Getenv("GAV_NIC_MODEL")),
-		GiteaURL:          strings.TrimRight(envString("GAV_GITEA_URL", ""), "/"),
-		RegistrationToken: envString("GAV_RUNNER_REGISTRATION_TOKEN", envString("GITEA_RUNNER_REGISTRATION_TOKEN", "")),
-		RunnerVersion:     envString("GAV_RUNNER_VERSION", DefaultRunnerVersion),
-		RunnerDownloadURL: strings.TrimSpace(os.Getenv("GAV_RUNNER_DOWNLOAD_URL")),
-		RunnerSHA256:      strings.TrimSpace(os.Getenv("GAV_RUNNER_SHA256")),
-		RunnerBinary:      envString("GAV_RUNNER_BINARY", DefaultRunnerBinary),
-		RunnerUser:        envString("GAV_RUNNER_USER", DefaultRunnerUser),
-		RunnerInstallDir:  envString("GAV_RUNNER_INSTALL_DIR", DefaultRunnerInstallDir),
-		SSHKeyFile:        strings.TrimSpace(os.Getenv("GAV_SSH_KEY_FILE")),
-		JobScript:         strings.TrimSpace(os.Getenv("GAV_JOB_SCRIPT")),
-		RunnerWorkDir:     envString("GAV_RUNNER_WORK_DIR", "/var/lib/gitea-runner"),
+		LibvirtURI:         envString("GAV_LIBVIRT_URI", DefaultLibvirtURI),
+		StateDir:           envString("GAV_STATE_DIR", DefaultStateDir),
+		CatalogFile:        strings.TrimSpace(os.Getenv("GAV_CATALOG_FILE")),
+		StoragePool:        envString("GAV_STORAGE_POOL", DefaultStoragePool),
+		StorageDir:         envString("GAV_STORAGE_DIR", DefaultStorageDir),
+		DomainPrefix:       envString("GAV_DOMAIN_PREFIX", DefaultDomainPrefix),
+		DomainType:         envString("GAV_DOMAIN_TYPE", DefaultDomainType),
+		OSInfoDB:           os.Getenv("GAV_OSINFO_DB"),
+		OSID:               envString("GAV_OS_ID", DefaultOSID),
+		Arch:               envString("GAV_ARCH", ""),
+		BaseImage:          os.Getenv("GAV_BASE_IMAGE"),
+		Bridge:             strings.TrimSpace(os.Getenv("GAV_BRIDGE")),
+		Network:            envString("GAV_NETWORK", DefaultNetwork),
+		IPRange:            strings.TrimSpace(os.Getenv("GAV_IP_RANGE")),
+		IPCIDR:             strings.TrimSpace(os.Getenv("GAV_IP_CIDR")),
+		IPGateway:          strings.TrimSpace(os.Getenv("GAV_IP_GATEWAY")),
+		MACPrefix:          envString("GAV_MAC_PREFIX", DefaultMACPrefix),
+		NICModel:           strings.TrimSpace(os.Getenv("GAV_NIC_MODEL")),
+		GiteaURL:           strings.TrimRight(envString("GAV_GITEA_URL", ""), "/"),
+		RegistrationToken:  envString("GAV_RUNNER_REGISTRATION_TOKEN", envString("GITEA_RUNNER_REGISTRATION_TOKEN", "")),
+		RunnerVersion:      envString("GAV_RUNNER_VERSION", DefaultRunnerVersion),
+		RunnerDownloadURL:  strings.TrimSpace(os.Getenv("GAV_RUNNER_DOWNLOAD_URL")),
+		RunnerSHA256:       strings.TrimSpace(os.Getenv("GAV_RUNNER_SHA256")),
+		RunnerBinary:       envString("GAV_RUNNER_BINARY", DefaultRunnerBinary),
+		RunnerUser:         envString("GAV_RUNNER_USER", DefaultRunnerUser),
+		RunnerInstallDir:   envString("GAV_RUNNER_INSTALL_DIR", DefaultRunnerInstallDir),
+		SSHKeyFile:         strings.TrimSpace(os.Getenv("GAV_SSH_KEY_FILE")),
+		JobScript:          strings.TrimSpace(os.Getenv("GAV_JOB_SCRIPT")),
+		RunnerWorkDir:      envString("GAV_RUNNER_WORK_DIR", "/var/lib/gitea-runner"),
+		PoolMode:           envString("GAV_POOL_MODE", DefaultPoolMode),
+		MaxVMs:             envInt(fail, "GAV_MAX_VMS", DefaultMaxVMs),
+		GiteaWebhookSecret: strings.TrimSpace(os.Getenv("GAV_GITEA_WEBHOOK_SECRET")),
+		HTTPAddr:           strings.TrimSpace(os.Getenv("GAV_HTTP_ADDR")),
+		UIDir:              envString("GAV_UI_DIR", DefaultUIDir),
+		HTTPToken:          strings.TrimSpace(os.Getenv("GAV_HTTP_TOKEN")),
 	}
 
 	if raw, ok := os.LookupEnv("GAV_CLOUD_INIT_PACKAGES"); ok {
@@ -247,6 +270,11 @@ func Load() (*Config, error) {
 func (c *Config) normalise() {
 	c.LibvirtURI = strings.TrimSpace(c.LibvirtURI)
 	c.StateDir = filepath.Clean(c.StateDir)
+	if c.CatalogFile == "" {
+		c.CatalogFile = filepath.Join(c.StateDir, "catalog.json")
+	} else {
+		c.CatalogFile = filepath.Clean(c.CatalogFile)
+	}
 	c.StorageDir = filepath.Clean(c.StorageDir)
 	c.DomainPrefix = strings.ToLower(strings.TrimSpace(c.DomainPrefix))
 	c.DomainType = strings.ToLower(strings.TrimSpace(c.DomainType))
@@ -304,6 +332,13 @@ func (c *Config) validate() error {
 	if c.PoolSize < 0 {
 		bad("GAV_POOL_SIZE must be zero or positive")
 	}
+	c.PoolMode = strings.ToLower(strings.TrimSpace(c.PoolMode))
+	if c.PoolMode != "on-demand" && c.PoolMode != "pool" {
+		bad("GAV_POOL_MODE must be on-demand or pool (got %q)", c.PoolMode)
+	}
+	if c.MaxVMs < 0 {
+		bad("GAV_MAX_VMS must be zero (unlimited) or positive")
+	}
 
 	// Static IP allocation is mandatory: runner VMs must be reachable from
 	// the host (and the job) at a predictable address.
@@ -323,6 +358,14 @@ func (c *Config) validate() error {
 	if c.Bridge == "" && c.Network == "" {
 		bad("either GAV_BRIDGE or GAV_NETWORK must be set")
 	}
+
+	// GAV_BASE_IMAGE seeds the first catalog image.  Once a catalog exists,
+	// images are managed through the UI/API and the variable is optional.
+	catalogExists := false
+	if _, err := os.Stat(c.CatalogFile); err == nil {
+		catalogExists = true
+	}
+
 	if c.RunnerEnabled() {
 		if c.GiteaURL == "" {
 			bad("GAV_RUNNER_REGISTRATION_TOKEN is set but GAV_GITEA_URL is empty")
@@ -330,8 +373,8 @@ func (c *Config) validate() error {
 		if c.RegistrationToken == "" {
 			bad("GAV_GITEA_URL is set but no registration token was provided (GAV_RUNNER_REGISTRATION_TOKEN or GITEA_RUNNER_REGISTRATION_TOKEN)")
 		}
-		if len(c.RunnerLabels) == 0 {
-			bad("GAV_RUNNER_LABELS is required when a runner is configured (for example ubuntu-24.04:host)")
+		if len(c.RunnerLabels) == 0 && !catalogExists {
+			bad("GAV_RUNNER_LABELS is required when a runner is configured (for example ubuntu-24.04:host); with a catalog, labels come from profiles")
 		}
 		if c.RunnerDownloadURL == "" {
 			bad("could not derive a runner download URL; set GAV_RUNNER_DOWNLOAD_URL")
@@ -343,8 +386,8 @@ func (c *Config) validate() error {
 			bad("GAV_RUNNER_TIMEOUT must be positive")
 		}
 	}
-	if c.BaseImage == "" {
-		bad("GAV_BASE_IMAGE is required (path to a cloud image)")
+	if c.BaseImage == "" && !catalogExists {
+		bad("GAV_BASE_IMAGE is required (path to a cloud image) until a catalog exists")
 	}
 	if c.PoolSize > 0 && c.MaxLifetime <= 0 {
 		bad("GAV_MAX_LIFETIME must be positive")

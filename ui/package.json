@@ -1,0 +1,25 @@
+{
+  "name": "gitea-actions-vm-ui",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "@chakra-ui/react": "2.10.10",
+    "@emotion/react": "11.14.0",
+    "@emotion/styled": "11.14.0",
+    "framer-motion": "11.18.2",
+    "next": "14.2.35",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "20.17.30",
+    "@types/react": "18.3.20",
+    "@types/react-dom": "18.3.6",
+    "typescript": "5.8.3"
+  }
+}

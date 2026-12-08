@@ -97,3 +97,39 @@ func TestStoreListIsSorted(t *testing.T) {
 		t.Fatalf("List() = %+v", list)
 	}
 }
+
+func TestStorePendingQueue(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := JobRequest{ID: 1, RunID: 10, Repo: "o/r", Labels: []string{"ubuntu-24.04"}, EnqueuedAt: time.Now().UTC()}
+	second := JobRequest{ID: 2, RunID: 11, Repo: "o/r", Labels: []string{"linux"}, EnqueuedAt: time.Now().UTC()}
+	if err := store.AddPending(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddPending(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddPending(first); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Pending(); len(got) != 2 || got[0].ID != 1 || got[1].ID != 2 {
+		t.Fatalf("pending = %+v", got)
+	}
+
+	reloaded, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Pending(); len(got) != 2 || got[1].ID != 2 {
+		t.Fatalf("pending after reload = %+v", got)
+	}
+	if err := reloaded.RemovePending(1); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Pending(); len(got) != 1 || got[0].ID != 2 {
+		t.Fatalf("pending after remove = %+v", got)
+	}
+}

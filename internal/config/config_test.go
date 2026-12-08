@@ -11,12 +11,13 @@ import (
 func clearEnv(t *testing.T) {
 	t.Helper()
 	names := []string{
-		"GAV_LIBVIRT_URI", "GAV_STATE_DIR", "GAV_STORAGE_POOL", "GAV_STORAGE_DIR",
+		"GAV_LIBVIRT_URI", "GAV_STATE_DIR", "GAV_CATALOG_FILE", "GAV_STORAGE_POOL", "GAV_STORAGE_DIR",
 		"GAV_DOMAIN_PREFIX", "GAV_DOMAIN_TYPE", "GAV_OSINFO_DB", "GAV_OS_ID", "GAV_ARCH",
 		"GAV_BASE_IMAGE", "GAV_MEMORY_MB", "GAV_VCPUS", "GAV_DISK_GB",
 		"GAV_BRIDGE", "GAV_NETWORK", "GAV_IP_RANGE", "GAV_IP_CIDR", "GAV_IP_GATEWAY",
 		"GAV_IP_DNS", "GAV_IP_EXCLUDE", "GAV_MAC_PREFIX", "GAV_NIC_MODEL", "GAV_MTU",
-		"GAV_POOL_SIZE", "GAV_RECONCILE_INTERVAL", "GAV_MAX_LIFETIME", "GAV_SHUTDOWN_GRACE",
+		"GAV_POOL_SIZE", "GAV_POOL_MODE", "GAV_MAX_VMS", "GAV_GITEA_WEBHOOK_SECRET",
+		"GAV_RECONCILE_INTERVAL", "GAV_MAX_LIFETIME", "GAV_SHUTDOWN_GRACE",
 		"GAV_GITEA_URL", "GAV_RUNNER_REGISTRATION_TOKEN", "GITEA_RUNNER_REGISTRATION_TOKEN",
 		"GAV_RUNNER_LABELS", "GAV_RUNNER_VERSION", "GAV_RUNNER_DOWNLOAD_URL", "GAV_RUNNER_SHA256",
 		"GAV_RUNNER_BINARY", "GAV_RUNNER_USER", "GAV_RUNNER_INSTALL_DIR", "GAV_RUNNER_TIMEOUT",
@@ -152,6 +153,58 @@ func TestInvalidIPConfigurationIsReported(t *testing.T) {
 	t.Setenv("GAV_IP_RANGE", "10.0.0.5-10.0.0.1")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load accepted an inverted IP range")
+	}
+}
+
+func TestCatalogFileAllowsMissingBaseImage(t *testing.T) {
+	validEnv(t)
+	t.Setenv("GAV_BASE_IMAGE", "")
+	catalogPath := filepath.Join(t.TempDir(), "catalog.json")
+	if err := os.WriteFile(catalogPath, []byte(`{"version":1,"images":[],"profiles":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GAV_CATALOG_FILE", catalogPath)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CatalogFile != catalogPath {
+		t.Fatalf("CatalogFile = %q", cfg.CatalogFile)
+	}
+}
+
+func TestCatalogFileDefaultsToStateDir(t *testing.T) {
+	validEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CatalogFile != filepath.Join(cfg.StateDir, "catalog.json") {
+		t.Fatalf("CatalogFile = %q", cfg.CatalogFile)
+	}
+}
+
+func TestSchedulingDefaults(t *testing.T) {
+	validEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PoolMode != "on-demand" || cfg.MaxVMs != 10 {
+		t.Fatalf("mode/max = %q/%d", cfg.PoolMode, cfg.MaxVMs)
+	}
+	t.Setenv("GAV_POOL_MODE", "pool")
+	t.Setenv("GAV_MAX_VMS", "3")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PoolMode != "pool" || cfg.MaxVMs != 3 {
+		t.Fatalf("mode/max = %q/%d", cfg.PoolMode, cfg.MaxVMs)
+	}
+	t.Setenv("GAV_POOL_MODE", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted an invalid mode")
 	}
 }
 

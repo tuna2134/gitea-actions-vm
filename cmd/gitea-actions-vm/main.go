@@ -24,6 +24,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"gitea-actions-vm/internal/catalog"
 	"gitea-actions-vm/internal/cloudinit"
 	"gitea-actions-vm/internal/config"
 	"gitea-actions-vm/internal/ipam"
@@ -52,6 +53,8 @@ func run(args []string) error {
 	switch command {
 	case "run":
 		return cmdRun(rest)
+	case "serve":
+		return cmdServe(rest)
 	case "create":
 		return cmdCreate(rest)
 	case "list", "ls":
@@ -84,6 +87,8 @@ Usage:
 Commands:
   run        Run the pool controller: keep GAV_POOL_SIZE runner VMs warm,
              replace each one after its single job finishes.
+  serve      Run the controller together with the management API and the
+             statically exported Next.js UI (bind GAV_HTTP_ADDR).
   create     Create one runner VM now and print its address.
   list       List the runner VMs this controller manages.
   destroy    Destroy one VM (or --all) and delete its storage volumes.
@@ -105,6 +110,10 @@ The most important ones:
   GAV_GITEA_URL                Gitea URL used by the in-VM runner
   GAV_RUNNER_REGISTRATION_TOKEN  Gitea runner registration token
   GAV_RUNNER_LABELS            runner labels, e.g. ubuntu-24.04:host
+  GAV_HTTP_ADDR                serve: listen address (default 127.0.0.1:8080)
+  GAV_UI_DIR                   serve: directory of the exported Next.js UI
+                               (default ui/out)
+  GAV_HTTP_TOKEN               serve: optional bearer token for /api/v1/*
 
 Examples:
   GAV_BRIDGE=br0 GAV_IP_CIDR=10.20.0.0/24 \
@@ -189,6 +198,7 @@ func cmdCreate(args []string) error {
 	fs.SetOutput(os.Stderr)
 	wait := fs.Bool("wait", false, "wait until SSH on port 22 accepts connections")
 	timeout := fs.Duration("timeout", 5*time.Minute, "how long --wait waits for SSH")
+	profileName := fs.String("profile", "", "catalog profile to use (default: first profile)")
 	logLevel := fs.String("log-level", "", "override GAV_LOG_LEVEL")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -207,12 +217,17 @@ func cmdCreate(args []string) error {
 	ctx, stop := signalContext()
 	defer stop()
 
-	inst, err := manager.Create(ctx)
+	inst, err := manager.Create(ctx, *profileName)
 	if err != nil {
 		return err
 	}
 
 	fmt.Printf("name:     %s\n", inst.Name)
+	fmt.Printf("profile:  %s\n", inst.Profile)
+	if len(inst.Labels) > 0 {
+		fmt.Printf("labels:   %s\n", strings.Join(inst.Labels, ","))
+	}
+	fmt.Printf("resources: %d vCPU / %d MiB / %d GiB\n", inst.VCPUs, inst.MemoryMB, inst.DiskGB)
 	fmt.Printf("ip:       %s\n", inst.IP)
 	fmt.Printf("mac:      %s\n", inst.MAC)
 	fmt.Printf("gateway:  %s\n", inst.Gateway)
@@ -275,10 +290,10 @@ func cmdList(args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tMAC\tOS\tRUNNER\tAGE")
+	fmt.Fprintln(tw, "NAME\tPROFILE\tSTATE\tIP\tMAC\tOS\tRUNNER\tAGE")
 	for _, r := range rows {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
-			r.Name, r.State, r.IP, r.MAC, r.OSID, r.Runner, r.AgeString())
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+			r.Name, r.Profile, r.State, r.IP, r.MAC, r.OSID, r.Runner, r.AgeString())
 	}
 	if len(rows) == 0 {
 		fmt.Fprintln(tw, "(no runner VMs; start `gitea-actions-vm run` or `create`)")
@@ -332,6 +347,7 @@ func cmdRender(args []string) error {
 	fs.SetOutput(os.Stderr)
 	showSecrets := fs.Bool("show-secrets", false, "do not redact the runner registration token")
 	only := fs.String("only", "all", "domain|seed|all")
+	profileName := fs.String("profile", "", "catalog profile to render (default: first profile)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -348,6 +364,39 @@ func cmdRender(args []string) error {
 	db, dbPath, err := osdb.Load(cfg.OSInfoDB)
 	if err != nil {
 		return err
+	}
+	cat, err := catalog.Load(cfg.CatalogFile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		cat = catalog.DefaultFromConfig(cfg)
+	}
+	profile, ok := cat.Profile(*profileName)
+	if !ok {
+		if *profileName != "" {
+			return fmt.Errorf("profile %q not found in %s", *profileName, cfg.CatalogFile)
+		}
+		if len(cat.Profiles) == 0 {
+			return errors.New("no profiles are configured")
+		}
+		profile = cat.Profiles[0]
+	}
+	image, ok := cat.Image(profile.ImageID)
+	if !ok {
+		return fmt.Errorf("profile %q references unknown image %q", profile.Name, profile.ImageID)
+	}
+	memoryMB := profile.MemoryMB
+	if memoryMB == 0 {
+		memoryMB = cfg.MemoryMB
+	}
+	vcpus := profile.VCPUs
+	if vcpus == 0 {
+		vcpus = cfg.VCPUs
+	}
+	diskGB := profile.DiskGB
+	if diskGB == 0 {
+		diskGB = cfg.DiskGB
 	}
 	alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude)
 	if err != nil {
@@ -366,17 +415,17 @@ func cmdRender(args []string) error {
 	spec := vm.Spec{
 		Name:        name,
 		UUID:        "00000000-0000-4000-8000-000000000000",
-		OSID:        cfg.OSID,
-		Arch:        cfg.ArchForOSInfo(),
+		OSID:        image.OSID,
+		Arch:        image.Arch,
 		DomainType:  cfg.DomainType,
 		Bridge:      cfg.Bridge,
 		Network:     cfg.Network,
 		NICModel:    cfg.NICModel,
 		MAC:         mac,
 		MTU:         cfg.MTU,
-		MemoryBytes: cfg.MemoryMB << 20,
-		VCPUs:       cfg.VCPUs,
-		DiskBytes:   cfg.DiskGB << 30,
+		MemoryBytes: memoryMB << 20,
+		VCPUs:       vcpus,
+		DiskBytes:   diskGB << 30,
 		StoragePool: cfg.StoragePool,
 		RootVolume:  name + "-root.qcow2",
 		SeedVolume:  name + "-seed.iso",
@@ -396,9 +445,17 @@ func cmdRender(args []string) error {
 	}
 
 	if *only == "seed" || *only == "all" {
-		runner := pool.RunnerFromConfig(cfg)
+		var runner *cloudinit.Runner
+		if cfg.RunnerEnabled() && !cfg.JobEnabled() && len(profile.Labels) > 0 {
+			runner = pool.RunnerFromConfig(cfg)
+			runner.Labels = append([]string{}, profile.Labels...)
+		}
 		if runner != nil && !*showSecrets {
 			runner.RegistrationToken = "REDACTED-TOKEN"
+		}
+		packages := image.Packages
+		if packages == nil {
+			packages = cfg.CloudInitPackages
 		}
 		opts := &cloudinit.Options{
 			Hostname:      name,
@@ -411,7 +468,7 @@ func cmdRender(args []string) error {
 			MTU:           cfg.MTU,
 			RunnerSudo:    cfg.RunnerSudo,
 			DebugHold:     cfg.DebugHold,
-			Packages:      cfg.CloudInitPackages,
+			Packages:      packages,
 			PackageUpdate: cfg.CloudInitPackageUpdate,
 		}
 		if cfg.JobEnabled() {
@@ -452,8 +509,13 @@ func cmdEnv(args []string) error {
 	if token != "" {
 		token = redactString(token)
 	}
+	webhookSecret := cfg.GiteaWebhookSecret
+	if webhookSecret != "" {
+		webhookSecret = redactString(webhookSecret)
+	}
 	fmt.Printf(`GAV_LIBVIRT_URI=%s
 GAV_STATE_DIR=%s
+GAV_CATALOG_FILE=%s
 GAV_STORAGE_POOL=%s
 GAV_STORAGE_DIR=%s
 GAV_OS_ID=%s
@@ -466,19 +528,22 @@ GAV_IP_RANGE=%s
 GAV_IP_GATEWAY=%s
 GAV_IP_DNS=%s
 GAV_MAC_PREFIX=%s
+GAV_POOL_MODE=%s
+GAV_MAX_VMS=%d
 GAV_POOL_SIZE=%d
 GAV_RECONCILE_INTERVAL=%s
 GAV_MAX_LIFETIME=%s
 GAV_RUNNER_LABELS=%s
 GAV_GITEA_URL=%s
 GAV_RUNNER_REGISTRATION_TOKEN=%s
+GAV_GITEA_WEBHOOK_SECRET=%s
 `,
-		cfg.LibvirtURI, cfg.StateDir, cfg.StoragePool, cfg.StorageDir,
+		cfg.LibvirtURI, cfg.StateDir, cfg.CatalogFile, cfg.StoragePool, cfg.StorageDir,
 		cfg.OSID, cfg.BaseImage, cfg.Arch,
 		cfg.Bridge, cfg.Network, cfg.IPCIDR, cfg.IPRange, cfg.IPGateway,
 		strings.Join(cfg.DNS(), ","), cfg.MACPrefix,
-		cfg.PoolSize, cfg.ReconcileInterval, cfg.MaxLifetime,
-		strings.Join(cfg.RunnerLabels, ","), cfg.GiteaURL, token,
+		cfg.PoolMode, cfg.MaxVMs, cfg.PoolSize, cfg.ReconcileInterval, cfg.MaxLifetime,
+		strings.Join(cfg.RunnerLabels, ","), cfg.GiteaURL, token, webhookSecret,
 	)
 	return nil
 }

@@ -38,8 +38,9 @@ cloud-init の NoCloud シードは
 
 ## 特徴
 
-- **1 ジョブ 1 VM**。VM はジョブ終了後にゲスト自身が poweroff し、
-  コントローラがドメインとボリュームを削除して次の VM を作ります。
+- **1 ジョブ 1 VM**。既定のオンデマンドモードでは、Gitea でジョブが queued に
+  なった時点で VM を作成し、ジョブ完了（webhook）で必ず削除します。
+- **最大 VM 数**（`GAV_MAX_VMS` / UI）で同時に存在する VM を制限できます。
 - **ephemeral runner**（`register --ephemeral`）を使うため、1 台の VM は
   1 ジョブしか受信しません。ジョブ割り当て時にランナー資格情報は失効します。
 - **IP アドレス割り当てとブリッジを環境変数で指定**できます
@@ -52,6 +53,8 @@ cloud-init の NoCloud シードは
 - 状態は JSON に永続化され、コントローラ再起動時は既存 VM を引き継ぎます
   （ジョブ実行中の VM を勝手に消しません）。
 - `render` で libvirt に触れずに生成物を確認、`doctor` で環境を診断できます。
+- **管理 UI**（Next.js の static export + Chakra UI）で VM の一覧・作成・削除・
+  Reconcile をブラウザから操作できます。
 
 ## 必要なもの
 
@@ -105,7 +108,8 @@ export GAV_IP_GATEWAY=10.20.0.1
 export GAV_IP_DNS=10.20.0.1
 export GAV_BASE_IMAGE=/var/lib/libvirt/images/noble-server-cloudimg-amd64.img
 export GAV_OS_ID=ubuntu24.04
-export GAV_POOL_SIZE=2
+export GAV_POOL_MODE=on-demand     # ジョブ開始時に VM を作成（既定）
+export GAV_MAX_VMS=2
 
 export GAV_GITEA_URL=https://gitea.example.com
 export GAV_RUNNER_REGISTRATION_TOKEN='<Gitea の登録トークン>'
@@ -129,8 +133,10 @@ jobs:
       - run: make test
 ```
 
-`runs-on` は `GAV_RUNNER_LABELS` のいずれかと一致させてください。
-ジョブは VM 内で **host モード**（`ubuntu-24.04:host`）で実行されます。
+初回起動時は `GAV_RUNNER_LABELS` から `default` プロファイルが作られます。
+以降は管理 UI の「ラベル設定」でプロファイルを追加・編集してください
+（`runs-on` はプロファイルのラベルと一致させます）。ジョブは VM 内で
+**host モード**（`ubuntu-24.04:host`）で実行されます。
 
 ### ブリッジについて
 
@@ -169,6 +175,7 @@ export GAV_POOL_SIZE=2
 export GAV_GITEA_URL=https://gitea.example.com
 export GAV_RUNNER_REGISTRATION_TOKEN='<token>'
 export GAV_RUNNER_LABELS='ubuntu-24.04:host'
+export GAV_GITEA_WEBHOOK_SECRET='<ランダムな文字列>'
 
 gitea-actions-vm doctor
 gitea-actions-vm run
@@ -181,27 +188,50 @@ gitea-actions-vm run
 
 ## 動作の流れ
 
-1. `gitea-actions-vm run` は `GAV_POOL_SIZE` 台の VM を維持します。
-2. VM 作成時:
-   1. base image を content fingerprint 付きの名前で libvirt volume にアップロード
-      （同じイメージなら 2 回目以降は再利用）。
-   2. VM 用 qcow2 volume を作成し、base を backing store に指定。
-      さらに `StorageVol.Resize` で `GAV_DISK_GB`（未指定なら osinfo の推奨値）
-      まで拡張。
-   3. `GAV_IP_RANGE` から空き IP を確保し、IP から決定的に MAC を生成。
-   4. cloud-init の `meta-data` / `network-config` / `user-data` を YAML で生成し、
-      go-diskfs で `cidata` ラベルの ISO9660 を作成して volume にアップロード。
-   5. osinfo-go でドメイン XML を生成し、libvirt で define → start。
-3. ゲスト:
-   - cloud-init が `eth0` に静的 IP・デフォルトルート・DNS を設定。
-   - gitea-runner をダウンロード（既にイメージ内にあればそれを使用）し、
-     `register --no-interactive --ephemeral` で登録、`daemon` を起動。
-   - 1 ジョブを実行して daemon が終了したら、ゲストが poweroff。
-4. ホスト:
-   - ドメインが `shutoff` / `crashed` になったら、ACPI shutdown（必要なら強制）→
-     undefine → seed/root volume 削除 → 状態から削除。
-   - 足りない台数だけ新しい VM を作成。
-   - `GAV_MAX_LIFETIME` を超えた VM はジョブの有無に関わらず回収。
+### オンデマンドモード（既定: `GAV_POOL_MODE=on-demand`）
+
+1. Gitea でジョブが queued になると、`workflow_job` webhook が
+   `POST /api/v1/gitea/webhook` に届きます（HMAC 署名を検証）。
+2. ジョブのラベルに一致するプロファイルを選び、保留キューに入れます。
+3. 最大 VM 数（`maxVms`）とプロファイルの同時実行上限（`poolSize`、0 は無制限）
+   の範囲で VM を作成し、状態に `jobId` / `runId` / リポジトリを記録します。
+4. ゲストの ephemeral ランナーが登録され、1 ジョブを実行します。
+5. ジョブの `completed` webhook で **その VM を即座に削除**します。
+   ゲストの poweroff を検知した回収、`GAV_MAX_LIFETIME` による強制回収も
+   フォールバックとして動作するため、VM が残り続けることはありません。
+
+VM はジョブが来るまで 1 台も起動しません。ラベルごとのリソースは
+「ラベル設定（プロファイル）」で指定します。
+
+### 待機キュー
+
+最大 VM 数（`maxVms`）やプロファイルの同時実行数に達した場合、ジョブは
+**先入れ先出しのキュー** で待機します。空きが出ると次のジョブの VM が作成されます。
+
+![待機キュー](docs/management-ui-queue.png)
+
+- キューは `<GAV_STATE_DIR>/state.json` の `pending` に永続化され、
+  コントローラを再起動しても保持されます。
+- 状態に `jobId` を記録するため、再起動後も実行中 VM とキューの重複は発生しません。
+- `completed` webhook でキューからも削除されます。
+- UI の「ランナー VM」タブに順番・ジョブ ID・リポジトリ・ラベル・待機時間を表示し、
+  `GET /api/v1/queue` でも取得できます。
+- コントローラが停止している間にジョブが完了した場合、キューに残った項目が
+  後から VM を作る可能性があります。その VM はジョブを取れず
+  `GAV_MAX_LIFETIME` で回収されます。
+
+### プールモード（`GAV_POOL_MODE=pool`）
+
+1. 起動時に各プロファイルの `poolSize` 台の VM を維持します。
+2. 各 VM は ephemeral ランナーとして登録され、1 ジョブ実行後に poweroff します。
+3. コントローラが停止した VM を削除し、次の VM を補充します（最大 VM 数で上限）。
+4. `GAV_MAX_LIFETIME` を超えた VM はジョブの有無に関わらず回収します。
+
+どちらのモードでも、VM 作成時は base image を content fingerprint 付きの
+libvirt volume にアップロード（同一イメージは再利用）し、qcow2 volume を
+backing store 付きで作成して `StorageVol.Resize` でプロファイルの
+`diskGb`（0 なら osinfo 推奨値）まで拡張します。cloud-init seed は ISO9660 の
+volume としてアップロードし、読み取り専用の virtio ディスク（vdb）で接続します。
 
 ### ストレージの実装メモ
 
@@ -227,8 +257,10 @@ gitea-actions-vm run
 
 ## 環境変数
 
-`GAV_` 接頭辞の環境変数で設定します。すべて任意ですが、
-`GAV_BASE_IMAGE`・`GAV_IP_CIDR`・`GAV_IP_RANGE`・`GAV_IP_GATEWAY` は必須です。
+`GAV_` 接頭辞の環境変数で設定します。
+`GAV_IP_CIDR`・`GAV_IP_RANGE`・`GAV_IP_GATEWAY` は必須です。
+`GAV_BASE_IMAGE` は **カタログがまだ無いとき** の初期イメージとして必要です
+（カタログ作成後は UI/API でイメージを管理します）。
 
 ### libvirt / ストレージ
 
@@ -236,17 +268,18 @@ gitea-actions-vm run
 | --- | --- | --- |
 | `GAV_LIBVIRT_URI` | `qemu:///system` | libvirt 接続 URI |
 | `GAV_STATE_DIR` | `/var/lib/gitea-actions-vm` | 状態 JSON の保存先（サービスユーザーが書き込み可能であること） |
+| `GAV_CATALOG_FILE` | `<GAV_STATE_DIR>/catalog.json` | イメージ／プロファイル定義の保存先 |
 | `GAV_STORAGE_POOL` | `gitea-actions-vm` | 使用する libvirt ストレージプール名。無ければ dir プールとして作成 |
 | `GAV_STORAGE_DIR` | `/var/lib/libvirt/images/gitea-actions-vm` | プールのターゲットディレクトリ |
 | `GAV_DOMAIN_PREFIX` | `gav` | ドメイン名の接頭辞（`gav-xxxxxxxx`） |
 | `GAV_DOMAIN_TYPE` | `kvm` | `kvm` または `qemu` |
-| `GAV_BASE_IMAGE` | （必須） | ローカルの qcow2 cloud image パス |
+| `GAV_BASE_IMAGE` | 初回のみ | 初期カタログに登録する qcow2 cloud image パス |
 | `GAV_OSINFO_DB` | 自動検出 | osinfo-db のディレクトリ（`/usr/share/osinfo` など） |
-| `GAV_OS_ID` | `ubuntu24.04` | osinfo の short-id（例: `debian12`, `ubuntu22.04`） |
+| `GAV_OS_ID` | `ubuntu24.04` | 初期カタログの osinfo short-id（例: `debian12`） |
 | `GAV_ARCH` | ホスト | ゲストアーキテクチャ（`amd64` / `arm64` など） |
-| `GAV_MEMORY_MB` | osinfo 推奨 | メモリ（MiB） |
-| `GAV_VCPUS` | osinfo 推奨 | vCPU 数 |
-| `GAV_DISK_GB` | osinfo 推奨 | ルートディスク容量（GiB） |
+| `GAV_MEMORY_MB` | osinfo 推奨 | 初期プロファイルのメモリ（MiB） |
+| `GAV_VCPUS` | osinfo 推奨 | 初期プロファイルの vCPU 数 |
+| `GAV_DISK_GB` | osinfo 推奨 | 初期プロファイルのディスク容量（GiB） |
 
 ### ネットワーク / IP 割り当て
 
@@ -272,7 +305,9 @@ IPv4 のみ対応しています。
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `GAV_POOL_SIZE` | `1` | 維持する VM 台数（0 で自動作成なし） |
+| `GAV_POOL_MODE` | `on-demand` | `on-demand`（ジョブ開始時に作成・完了で削除）または `pool`（常時 `poolSize` 台） |
+| `GAV_MAX_VMS` | `10` | 同時に存在できる VM の最大数（0 で無制限）。UI の「設定」からも変更可 |
+| `GAV_POOL_SIZE` | `1` | 初期 `default` プロファイルの VM 台数（カタログ作成後は各プロファイルのプールサイズを使用） |
 | `GAV_RECONCILE_INTERVAL` | `5s` | 監視・補充の間隔 |
 | `GAV_MAX_LIFETIME` | `6h` | VM の最大寿命。超えたらジョブ中でも回収 |
 | `GAV_SHUTDOWN_GRACE` | `60s` | 削除時の ACPI shutdown 待ち時間 |
@@ -282,8 +317,9 @@ IPv4 のみ対応しています。
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `GAV_GITEA_URL` | （空） | Gitea の URL。設定すると VM 内でランナーを起動 |
+| `GAV_GITEA_WEBHOOK_SECRET` | （空） | `workflow_job` webhook の HMAC-SHA256 シークレット。空だと署名検証なし |
 | `GAV_RUNNER_REGISTRATION_TOKEN` | （空） | 登録トークン。`GITEA_RUNNER_REGISTRATION_TOKEN` も可 |
-| `GAV_RUNNER_LABELS` | （空） | ラベル（カンマ区切り）。runner 利用時は必須。例 `ubuntu-24.04:host` |
+| `GAV_RUNNER_LABELS` | （空） | 初期 `default` プロファイルのラベル。カタログ作成後はプロファイルで管理 |
 | `GAV_RUNNER_VERSION` | `5.2.0` | gitea-runner のバージョン（ダウンロード URL に使用） |
 | `GAV_RUNNER_DOWNLOAD_URL` | 自動生成 | バイナリの URL を明示指定 |
 | `GAV_RUNNER_SHA256` | （空） | ダウンロードしたバイナリの SHA-256（検証する場合） |
@@ -297,7 +333,7 @@ IPv4 のみ対応しています。
 | `GAV_RUNNER_INSECURE` | `false` | Gitea の TLS 検証をスキップ |
 | `GAV_RUNNER_DISABLE_CACHE` | `true` | ランナーのキャッシュサーバを無効化 |
 | `GAV_RUNNER_EXTRA_ARGS` | （空） | `daemon` に追加する引数 |
-| `GAV_CLOUD_INIT_PACKAGES` | `git,nodejs` | cloud-init が apt で導入するパッケージ（空文字で無効） |
+| `GAV_CLOUD_INIT_PACKAGES` | `git,nodejs` | イメージに追加パッケージが未設定のときに cloud-init が apt で導入する既定パッケージ（空文字で無効） |
 | `GAV_CLOUD_INIT_PACKAGE_UPDATE` | `true` | パッケージ導入前に `apt-get update` するか |
 
 ### その他
@@ -308,6 +344,9 @@ IPv4 のみ対応しています。
 | `GAV_SSH_AUTHORIZED_KEYS` | （空） | 公開鍵を直接指定（カンマ区切り） |
 | `GAV_JOB_SCRIPT` | （空） | Gitea の代わりに VM 内で実行するスクリプト（テスト用。実行後に poweroff） |
 | `GAV_DEBUG_HOLD` | `false` | ブートストラップ終了後も VM を止めずに保持（`/var/log/gav-bootstrap.log` の調査用） |
+| `GAV_HTTP_ADDR` | `127.0.0.1:8080` | `serve` の待ち受けアドレス |
+| `GAV_UI_DIR` | `ui/out` | エクスポート済み UI のディレクトリ |
+| `GAV_HTTP_TOKEN` | （空） | 管理 API の Bearer トークン |
 | `GAV_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 
 `GAV_JOB_SCRIPT` を指定すると、ランナー登録は行わずにそのスクリプトを
@@ -318,8 +357,10 @@ IPv4 のみ対応しています。
 
 ```console
 $ gitea-actions-vm run              # プールを維持（常駐）
+$ gitea-actions-vm serve            # コントローラ + 管理 API/UI（http://127.0.0.1:8080）
 $ gitea-actions-vm run --once       # 1 回だけ reconcile して終了（VM は残る）
 $ gitea-actions-vm create --wait    # 1 台作成し、SSH が開くまで待つ
+$ gitea-actions-vm create --profile large   # プロファイルを指定して作成
 $ gitea-actions-vm list             # 管理下の VM 一覧（--json も可）
 $ gitea-actions-vm destroy <name>   # 1 台削除（--all で全台）
 $ gitea-actions-vm render           # libvirt に触れず XML/cloud-init を表示
@@ -329,6 +370,207 @@ $ gitea-actions-vm env              # 実効設定（トークンはマスク）
 
 `render` は `--only domain` / `--only seed`、`--show-secrets` をサポートします。
 生成物の確認や、Issue 報告時の添付に使えます。
+
+## Gitea webhook の設定（オンデマンドモード）
+
+`GAV_POOL_MODE=on-demand` では、Gitea の `workflow_job` webhook が VM 作成の
+トリガーになります。Gitea の **システム / 組織 / リポジトリ** いずれかの
+Webhook に以下を登録してください。
+
+| 項目 | 値 |
+| --- | --- |
+| Target URL | `http://<gitea-actions-vm のアドレス>:8080/api/v1/gitea/webhook` |
+| HTTP Method | `POST` |
+| POST Content Type | `application/json` |
+| Secret | `GAV_GITEA_WEBHOOK_SECRET` と同じ値 |
+| Trigger On | `Workflow Job`（`workflow_job`） |
+
+Gitea の Webhook 設定で「Workflow Job」イベントを有効にしてください。
+`gitea-actions-vm` は次のように処理します。
+
+- `queued`: ラベルに一致するプロファイルがあれば、VM を保留キューへ
+- `completed`: その `jobId` の VM を削除
+- それ以外: 無視
+
+署名は `X-Gitea-Signature`（HMAC-SHA256）で検証します。Gitea から
+`127.0.0.1` などの内部アドレスへ配信する場合、Gitea 側の
+`[webhook] ALLOWED_HOST_LIST` にそのアドレスを追加する必要があります
+（Gitea の SSRF 保護）。
+
+UI の「概要」→「スケジューリング」に Webhook URL と署名設定の有無が表示されます。
+
+![スケジューリング設定](docs/management-ui-settings.png)
+
+## イメージとラベル設定（プロファイル）
+
+管理 UI の「イメージ」「ラベル設定」タブ（API は `/api/v1/images`・`/api/v1/profiles`）で、
+cloud image と **Gitea ラベルごとのリソース** を管理できます。
+
+![ラベル設定](docs/management-ui-profiles.png)
+
+### イメージ
+
+| フィールド | 例 | 説明 |
+| --- | --- | --- |
+| ID | `debian12` | プロファイルから参照する識別子 |
+| 表示名 | `Debian 12` | 一覧表示用 |
+| パス | `/var/lib/libvirt/images/debian-12.qcow2` | ホスト上の絶対パス。qcow2 のみ |
+| OS ID | `debian12` | osinfo-db の short-id（マシンタイプ・推奨値・virtio デバイスに使用） |
+| Arch | `x86_64` | `x86_64` / `aarch64` |
+| 追加パッケージ | `git, nodejs, jq` | cloud-init が導入するパッケージ。OS ごとに名前が異なる場合に指定。空欄なら `GAV_CLOUD_INIT_PACKAGES` の既定値 |
+
+![イメージ管理](docs/management-ui-images.png)
+
+追加時にコントローラがパスを読み、qcow2 ヘッダを検証します。base image は
+content fingerprint 付きの libvirt ボリュームとして一度だけアップロードされます。
+
+`追加パッケージ` は OS ごとに名前が異なるライブラリ（`git`・`nodejs`・
+ディストリ固有の `-dev` パッケージなど）をイメージ単位で指定するためのものです。
+空欄の場合は `GAV_CLOUD_INIT_PACKAGES`（既定 `git,nodejs`）が使われます。
+指定したパッケージは cloud-init の `packages:` として VM 起動時に apt で導入されます
+（エアギャップ環境ではイメージに同梱し、空欄 + `GAV_CLOUD_INIT_PACKAGES=` にしてください）。
+
+### プロファイル（ラベル設定）
+
+| フィールド | 例 | 説明 |
+| --- | --- | --- |
+| 名前 | `large` | プロファイルの識別子 |
+| Gitea ラベル | `ubuntu-24.04, linux` | カンマ区切り。`ubuntu-24.04` は `ubuntu-24.04:host` に正規化（host モードのみ） |
+| イメージ | `debian12` | 使用するイメージ |
+| vCPU | `2` | 0 で osinfo 推奨値 |
+| メモリ | `4096` | MiB。0 で osinfo 推奨値 |
+| ディスク | `40` | GiB。0 で osinfo 推奨値 |
+| プールサイズ | `2` | pool モードでは維持台数、on-demand モードでは同時実行の上限（0 は無制限） |
+
+コントローラはプロファイルごとに独立したプールを持ち、`poolSize` 台を維持します。
+ラベルを分ければ「小型ラベルは 1 vCPU / 1 GiB」「大型ラベルは 4 vCPU / 8 GiB」の
+ように、同じ Gitea インスタンスで複数のランナークラスを運用できます。
+
+### カタログファイル
+
+設定は `GAV_CATALOG_FILE`（既定 `<GAV_STATE_DIR>/catalog.json`）に保存されます。
+
+```json
+{
+  "version": 1,
+  "mode": "on-demand",
+  "maxVms": 10,
+  "images": [
+    {
+      "id": "debian12",
+      "name": "Debian 12",
+      "path": "/var/lib/libvirt/images/debian-12.qcow2",
+      "osId": "debian12",
+      "arch": "x86_64",
+      "packages": ["git", "nodejs", "jq"]
+    }
+  ],
+  "profiles": [
+    {
+      "name": "large",
+      "labels": ["debian-large:host"],
+      "imageId": "debian12",
+      "vcpus": 2,
+      "memoryMb": 1536,
+      "diskGb": 12,
+      "poolSize": 1
+    }
+  ]
+}
+```
+
+- カタログが無い初回起動時は、`GAV_BASE_IMAGE` / `GAV_OS_ID` / `GAV_RUNNER_LABELS` /
+  `GAV_MEMORY_MB` / `GAV_VCPUS` / `GAV_DISK_GB` / `GAV_POOL_SIZE` から
+  `default` イメージ・プロファイルを作成します。
+- 一度作成されたら UI/API の設定が優先です（環境変数は初期値のみ）。
+- プロファイルを削除しても既存 VM はすぐには消えません。ジョブ終了または
+  `GAV_MAX_LIFETIME` で回収され、以降は新規作成されません。
+- リソース変更は **新しく作成される VM** に適用されます。既存 VM を新しいサイズに
+  したい場合は削除して Reconcile してください。
+
+## 管理 UI（Next.js + Chakra UI）
+
+`gitea-actions-vm serve` はプールコントローラと同時に、管理用の JSON API と
+Next.js の **static export**（`output: "export"`）を配信します。
+UI は [Chakra UI](https://chakra-ui.com/) で作られており、ビルド後は
+Node.js 不要で Go バイナリ（+ 静的ファイル）だけで動きます。
+
+![管理 UI](docs/management-ui.png)
+
+![スケジューリング設定](docs/management-ui-settings.png)
+
+### ビルドと起動
+
+```console
+$ make ui                       # cd ui && npm ci && npm run build（ui/out を生成）
+$ gitea-actions-vm serve        # http://127.0.0.1:8080
+```
+
+`serve` は次の環境変数を尊重します。
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `GAV_HTTP_ADDR` | `127.0.0.1:8080` | 待ち受けアドレス（`--http-addr` で上書き可） |
+| `GAV_UI_DIR` | `ui/out` | エクスポート済み UI のディレクトリ（`--ui-dir` で上書き可） |
+| `GAV_HTTP_TOKEN` | （空） | 設定すると `/api/v1/*` に Bearer トークンが必要 |
+
+UI では以下を操作できます。
+
+- プール設定（ネットワーク / IP レンジ / Gitea / カタログ）の確認
+- **イメージの追加・編集・削除**（qcow2 のパス、OS ID、OS ごとの追加パッケージ）
+- **ラベル設定（プロファイル）の追加・編集・削除**
+  （ラベル、イメージ、vCPU、メモリ、ディスク、プールサイズ）
+- プロファイルを選んで「VM を作成」、VM の「削除」
+- 管理下 VM の一覧（プロファイル・**ジョブ ID / リポジトリ**・ラベル・
+  リソース・状態・IP・経過時間）を 5 秒ごとに自動更新
+- **待機キュー**（順番・ジョブ・ラベル・待機時間）の表示
+- スケジューリング設定（`on-demand` / `pool`、最大 VM 数、Webhook URL の確認）
+- 「Reconcile」でプールを即時補充（オンデマンドでは保留ジョブの処理）
+- `GAV_HTTP_TOKEN` 設定時のトークン入力（ブラウザの localStorage に保存）
+
+### API
+
+| メソッド | パス | 説明 |
+| --- | --- | --- |
+| `GET` | `/api/v1/health` | ヘルスチェック（認証不要） |
+| `GET` | `/api/v1/settings` | スケジューリング設定（mode / maxVms） |
+| `PUT` | `/api/v1/settings` | スケジューリング設定を変更 |
+| `POST` | `/api/v1/gitea/webhook` | Gitea `workflow_job` webhook（署名検証） |
+| `GET` | `/api/v1/overview` | プール設定・稼働状況 |
+| `GET` | `/api/v1/instances` | 管理下 VM の一覧（libvirt の現在状態つき） |
+| `GET` | `/api/v1/queue` | 待機中のジョブ（順番・待機時間） |
+| `POST` | `/api/v1/instances` | VM を 1 台作成（body: `{"profile":"small"}`、省略時は先頭プロファイル） |
+| `DELETE` | `/api/v1/instances/{name}` | VM を削除（ドメイン + ボリューム） |
+| `POST` | `/api/v1/reconcile` | Reconcile を実行 |
+| `GET` | `/api/v1/images` | イメージ一覧 |
+| `POST` | `/api/v1/images` | イメージを追加／更新（upsert） |
+| `DELETE` | `/api/v1/images/{id}` | イメージを削除（使用中は 409） |
+| `GET` | `/api/v1/profiles` | ラベル設定一覧 |
+| `POST` | `/api/v1/profiles` | ラベル設定を追加／更新（upsert） |
+| `DELETE` | `/api/v1/profiles/{name}` | ラベル設定を削除 |
+
+`GAV_HTTP_TOKEN` を設定した場合、`Authorization: Bearer <token>` または
+`X-GAV-Token: <token>` が必要です（`/api/v1/health` を除く）。
+
+```console
+$ curl -H "Authorization: Bearer $GAV_HTTP_TOKEN" \
+    http://127.0.0.1:8080/api/v1/instances
+```
+
+### 開発
+
+```console
+$ cd ui
+$ NEXT_PUBLIC_API_BASE=http://127.0.0.1:8080 npm run dev   # http://localhost:3000
+```
+
+API は CORS を許可しているため、Next.js の dev サーバから直接叩けます。
+本番は `npm run build` の静的成果物を Go サーバが同一オリジンで配信します。
+
+> **セキュリティ**: 既定では `127.0.0.1` にのみバインドしますが、API は VM を
+> 作成・削除できるため、外部公開する場合は `GAV_HTTP_TOKEN` と TLS 終端
+> （リバースプロキシ）を必ず併用してください。リモートから使う場合は
+> `ssh -L 8080:127.0.0.1:8080 host` のような SSH トンネルが簡単です。
 
 ## systemd で常駐
 
@@ -346,7 +588,18 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now gitea-actions-vm
 ```
 
-`/etc/gitea-actions-vm/env` の例は `.env.example` を参照してください。
+管理 UI も常駐させる場合は、UI を `/usr/share/gitea-actions-vm/ui` に配置し、
+`/etc/gitea-actions-vm/env` に `GAV_HTTP_ADDR=127.0.0.1:8080` と
+`GAV_UI_DIR=/usr/share/gitea-actions-vm/ui` を追加したうえで、ユニットの
+`ExecStart` を `serve` に変更してください（[deploy/gitea-actions-vm.service](deploy/gitea-actions-vm.service)
+にコメント例があります）。
+
+```console
+$ sudo install -d /usr/share/gitea-actions-vm/ui
+$ sudo cp -r ui/out/. /usr/share/gitea-actions-vm/ui/
+```
+
+`/etc/gitea-actions-vm/env` の例は [.env.example](.env.example) を参照してください。
 
 ## セキュリティ上の注意
 
@@ -400,7 +653,10 @@ sudo systemctl enable --now gitea-actions-vm
 ## 開発
 
 ```
-cmd/gitea-actions-vm/   CLI（run / create / list / destroy / render / doctor）
+cmd/gitea-actions-vm/   CLI（run / serve / create / list / destroy / render / doctor）
+internal/api/           管理 API と静的 UI の配信
+internal/catalog/       イメージ／プロファイル（カタログ）の保存と検証
+ui/                     Next.js + Chakra UI（static export）の管理画面
 internal/config/        環境変数の読み込みと検証
 internal/ipam/          IPv4 レンジ、除外、MAC 導出
 internal/cloudinit/     meta-data / user-data / network-config の生成
@@ -432,7 +688,30 @@ Debian 12 cloud image + libvirt 10.0.0 + **Gitea 28.4.0** + **gitea-runner 5.2.0
 - ジョブ終了後にゲストが poweroff し、コントローラがドメインとボリュームを削除して
   代替 VM を作成する
 - 2 本目のジョブは新しい VM（新しいランナー）で実行され、同じサイクルを繰り返す
+- **オンデマンドモード**（`GAV_MAX_VMS=1`）で、ジョブ queued 前は VM 0 台、
+  queued 後に 1 台だけ作成され、完了 webhook で削除されること
+- 2 ジョブを push した場合、1 台ずつ順番に実行され（最大同時 1 台）、
+  ジョブ 7 → VM `gav-fa4dd4ce`、ジョブ 8 → VM `gav-0bf9193c` と別 VM になり、
+  両方 success・最終的に VM 0 台になること
+- 3 ジョブ・`GAV_MAX_VMS=1` で、1 台実行 + 2 台待機（キュー）になること
+- 待機中にコントローラを再起動してもキューが保持され、再起動後も
+  ジョブ 1/2/3 がそれぞれ別 VM で success、最終的に VM 0 台・キュー 0 になること
+
+管理 UI についても、ビルドした static export を Go サーバから配信し、
+ヘッドレス Chromium で以下を確認済みです。
+
+- ダッシュボードの表示（設定カード・VM 一覧・自動更新）
+- UI からの **イメージ追加**（qcow2 パス + OS ID）
+- UI からの **ラベル設定追加**（`debian-small` 1 vCPU / 1024 MiB / 10 GiB、
+  `debian-large` 2 vCPU / 1536 MiB / 12 GiB、それぞれ poolSize 1）
+- プロファイルごとに VM が 2 台作成され、libvirt の XML とボリューム容量が
+  指定どおり（1 vCPU / 1 GiB / 10 GiB、2 vCPU / 1.5 GiB / 12 GiB）になること
+- イメージの「追加パッケージ」に `git, nodejs, jq` を指定し、VM 内で `jq` が
+  導入されていること（cloud-init の `packages:`）
+- `gav render --profile small` の cloud-init に
+  `--labels 'debian-small:host'` が入ること
+- UI からの VM 削除、`GAV_HTTP_TOKEN` 設定時のトークン入力モーダル
 
 再現手順は「クイックスタート」のとおりです。Gitea 側でリポジトリ用の
-登録トークンを発行し、`.gitea/workflows/*.yml` の `runs-on` を
-`GAV_RUNNER_LABELS` に合わせてください。
+登録トークンを発行し、管理 UI の「ラベル設定」で `runs-on` と同じラベルを持つ
+プロファイル（イメージ・vCPU・メモリ・ディスク・プールサイズ）を作成してください。

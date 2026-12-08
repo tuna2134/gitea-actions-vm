@@ -1,0 +1,251 @@
+package catalog
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"gitea-actions-vm/internal/config"
+)
+
+func testConfig() *config.Config {
+	return &config.Config{
+		OSID:      "testos",
+		BaseImage: "/var/lib/libvirt/images/test.qcow2",
+		Arch:      "amd64",
+		VCPUs:     2,
+		MemoryMB:  2048,
+		DiskGB:    20,
+		PoolSize:  1,
+		RunnerLabels: []string{
+			"ubuntu-24.04",
+			"linux:host",
+		},
+	}
+}
+
+func TestNormalizeLabels(t *testing.T) {
+	labels, err := NormalizeLabels([]string{"ubuntu-24.04, linux:host", "linux", "ubuntu-24.04:host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ubuntu-24.04:host", "linux:host"}
+	if len(labels) != len(want) {
+		t.Fatalf("labels = %v", labels)
+	}
+	for i := range want {
+		if labels[i] != want[i] {
+			t.Fatalf("labels = %v, want %v", labels, want)
+		}
+	}
+	if _, err := NormalizeLabels([]string{"ubuntu:docker://image"}); err == nil {
+		t.Fatal("accepted a docker label")
+	}
+}
+
+func TestDefaultFromConfig(t *testing.T) {
+	cat := DefaultFromConfig(testConfig())
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Images) != 1 || cat.Images[0].Path != "/var/lib/libvirt/images/test.qcow2" {
+		t.Fatalf("images = %+v", cat.Images)
+	}
+	profile := cat.Profiles[0]
+	if profile.Name != "default" || profile.PoolSize != 1 || len(profile.Labels) != 2 {
+		t.Fatalf("profile = %+v", profile)
+	}
+}
+
+func TestOpenCreatesAndPersists(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "catalog.json")
+	fallback := DefaultFromConfig(testConfig())
+
+	store, err := Open(path, &fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("catalog file not created: %v", err)
+	}
+
+	image := Image{ID: "debian", Name: "Debian", Path: "/var/lib/libvirt/images/debian.qcow2", OSID: "debian12", Arch: "x86_64"}
+	if err := store.UpsertImage(image); err != nil {
+		t.Fatal(err)
+	}
+	profile := Profile{Name: "large", Labels: []string{"debian-12"}, ImageID: "debian", VCPUs: 4, MemoryMB: 4096, DiskGB: 40, PoolSize: 2}
+	if err := store.UpsertProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.Image("debian"); !ok || got.Path != image.Path {
+		t.Fatalf("image after reload = %+v", got)
+	}
+	got, ok := reloaded.Profile("large")
+	if !ok {
+		t.Fatal("profile missing after reload")
+	}
+	if len(got.Labels) != 1 || got.Labels[0] != "debian-12:host" {
+		t.Fatalf("labels = %v", got.Labels)
+	}
+}
+
+func TestDeleteReferencedImageFails(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "catalog.json"), ptr(DefaultFromConfig(testConfig())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteImage("default"); err == nil {
+		t.Fatal("deleted an image referenced by a profile")
+	}
+	if err := store.DeleteProfile("default"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteImage("default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Image("default"); ok {
+		t.Fatal("image still present")
+	}
+}
+
+func TestDeleteMissing(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "catalog.json"), ptr(DefaultFromConfig(testConfig())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteProfile("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := store.DeleteImage("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestInvalidProfilesAreRejected(t *testing.T) {
+	cat := DefaultFromConfig(testConfig())
+	cat.Profiles[0].ImageID = "missing"
+	if err := cat.Validate(); err == nil {
+		t.Fatal("accepted a profile with an unknown image")
+	}
+
+}
+
+func TestValidateRejectsBadImage(t *testing.T) {
+	cat := DefaultFromConfig(testConfig())
+	cat.Images[0].Path = "relative/path.qcow2"
+	if err := cat.Validate(); err == nil {
+		t.Fatal("accepted a relative image path")
+	}
+
+	cat = DefaultFromConfig(testConfig())
+	cat.Images[0].ID = "bad id"
+	if err := cat.Validate(); err == nil {
+		t.Fatal("accepted an invalid image id")
+	}
+}
+
+func ptr[T any](value T) *T { return &value }
+
+func TestNormalizePackages(t *testing.T) {
+	packages, err := NormalizePackages([]string{"git, nodejs", "jq", "git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"git", "nodejs", "jq"}
+	if len(packages) != len(want) {
+		t.Fatalf("packages = %v", packages)
+	}
+	for i := range want {
+		if packages[i] != want[i] {
+			t.Fatalf("packages = %v, want %v", packages, want)
+		}
+	}
+	if packages, err := NormalizePackages(nil); err != nil || packages != nil {
+		t.Fatalf("nil packages = %v, %v", packages, err)
+	}
+	if packages, err := NormalizePackages([]string{"  ", ""}); err != nil || packages != nil {
+		t.Fatalf("blank packages = %v, %v", packages, err)
+	}
+	if _, err := NormalizePackages([]string{"bad package"}); err == nil {
+		t.Fatal("accepted a package name with a space")
+	}
+}
+
+func TestImagePackagesPersist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	store, err := Open(path, ptr(DefaultFromConfig(testConfig())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := Image{
+		ID: "alpine", Name: "Alpine", Path: "/var/lib/libvirt/images/alpine.qcow2",
+		OSID: "alpine3.20", Arch: "x86_64", Packages: []string{"git", "nodejs", "libvirt-dev"},
+	}
+	if err := store.UpsertImage(image); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := reloaded.Image("alpine")
+	if !ok {
+		t.Fatal("image missing")
+	}
+	if len(got.Packages) != 3 || got.Packages[2] != "libvirt-dev" {
+		t.Fatalf("packages = %v", got.Packages)
+	}
+
+	// An image without packages keeps a nil list (global default).
+	fallback, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def, _ := fallback.Image("default"); def.Packages != nil {
+		t.Fatalf("default packages = %v, want nil", def.Packages)
+	}
+}
+
+func TestDefaultSchedulingSettings(t *testing.T) {
+	cfg := testConfig()
+	cfg.PoolMode = ModeOnDemand
+	cfg.MaxVMs = 5
+	cat := DefaultFromConfig(cfg)
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cat.Mode != ModeOnDemand || cat.MaxVMs != 5 {
+		t.Fatalf("mode/max = %q/%d", cat.Mode, cat.MaxVMs)
+	}
+}
+
+func TestUpdateSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	store, err := Open(path, ptr(DefaultFromConfig(testConfig())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateSettings(ModePool, 3); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Snapshot().Mode != ModePool || reloaded.Snapshot().MaxVMs != 3 {
+		t.Fatalf("settings = %+v", reloaded.Snapshot())
+	}
+	if err := store.UpdateSettings("invalid", 1); err == nil {
+		t.Fatal("accepted an invalid mode")
+	}
+	if err := store.UpdateSettings(ModeOnDemand, -1); err == nil {
+		t.Fatal("accepted a negative max")
+	}
+}

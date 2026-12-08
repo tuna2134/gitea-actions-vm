@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"gitea-actions-vm/internal/catalog"
 	"gitea-actions-vm/internal/cloudinit"
 	"gitea-actions-vm/internal/config"
 	"gitea-actions-vm/internal/ipam"
@@ -23,9 +24,10 @@ import (
 	"github.com/tuna2134/osinfo-go/osinfo"
 )
 
-// Manager owns the VM fleet: it provisions runner VMs, reaps the ones that
-// have finished their single job (the guest powers itself off after the
-// ephemeral runner exits), and replaces them to keep GAV_POOL_SIZE warm.
+// Manager owns the VM fleet: it provisions runner VMs for every catalog
+// profile, reaps the ones that have finished their single job (the guest
+// powers itself off after the ephemeral runner exits), and replaces them to
+// keep each profile's pool size warm.
 type Manager struct {
 	cfg    *config.Config
 	logger *slog.Logger
@@ -33,20 +35,18 @@ type Manager struct {
 	store   *Store
 	backend *vm.Backend
 	alloc   *ipam.Allocator
-
-	runner *cloudinit.Runner
+	catalog *catalog.Store
 
 	mu         sync.Mutex
 	storage    *storage.Manager
 	db         *osinfo.DB
 	osinfoPath string
-	baseInfo   storage.ImageInfo
 	prepared   bool
 }
 
-// New connects to libvirt and loads the persisted state.  Storage and the
-// osinfo database are opened lazily by Create/Reconcile (or eagerly with
-// Prepare), so read-only commands like `list` do not need them.
+// New connects to libvirt and loads the persisted state and catalog.  Storage
+// and the osinfo database are opened lazily by Create/Reconcile (or eagerly
+// with Prepare), so read-only commands like `list` do not need them.
 func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 	if cfg == nil {
 		return nil, errors.New("pool: nil config")
@@ -58,10 +58,6 @@ func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("IP configuration: %w", err)
 	}
-	if cfg.PoolSize > alloc.Usable() {
-		return nil, fmt.Errorf("GAV_POOL_SIZE=%d needs %d addresses but GAV_IP_RANGE %s only has %d usable",
-			cfg.PoolSize, cfg.PoolSize, cfg.IPRange, alloc.Usable())
-	}
 	store, err := OpenStore(cfg.StateDir)
 	if err != nil {
 		return nil, err
@@ -71,17 +67,21 @@ func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 		return nil, err
 	}
 
-	m := &Manager{
+	fallback := catalog.DefaultFromConfig(cfg)
+	cat, err := catalog.Open(cfg.CatalogFile, &fallback)
+	if err != nil {
+		backend.Close()
+		return nil, err
+	}
+
+	return &Manager{
 		cfg:     cfg,
 		logger:  logger,
 		store:   store,
 		backend: backend,
 		alloc:   alloc,
-	}
-	if cfg.RunnerEnabled() {
-		m.runner = runnerFromConfig(cfg)
-	}
-	return m, nil
+		catalog: cat,
+	}, nil
 }
 
 func runnerFromConfig(cfg *config.Config) *cloudinit.Runner {
@@ -104,6 +104,18 @@ func runnerFromConfig(cfg *config.Config) *cloudinit.Runner {
 	}
 }
 
+// runnerFor builds the in-guest runner description for a profile's labels.
+// It returns nil when the VM should stay idle (no Gitea configured, no
+// labels, or job-script mode).
+func (m *Manager) runnerFor(labels []string) *cloudinit.Runner {
+	if !m.cfg.RunnerEnabled() || m.cfg.JobEnabled() || len(labels) == 0 {
+		return nil
+	}
+	runner := runnerFromConfig(m.cfg)
+	runner.Labels = append([]string(nil), labels...)
+	return runner
+}
+
 // Close releases the libvirt connection and the storage pool handle.
 func (m *Manager) Close() {
 	m.mu.Lock()
@@ -124,8 +136,11 @@ func (m *Manager) Store() *Store { return m.store }
 // Allocator exposes the IP pool for diagnostics.
 func (m *Manager) Allocator() *ipam.Allocator { return m.alloc }
 
+// Catalog exposes the image/profile catalog.
+func (m *Manager) Catalog() *catalog.Store { return m.catalog }
+
 // Prepare opens the libvirt storage pool, loads the osinfo database and
-// validates the base image.  It is safe to call repeatedly.
+// validates every catalog image.  It is safe to call repeatedly.
 func (m *Manager) Prepare() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -143,25 +158,48 @@ func (m *Manager) prepareLocked() error {
 	if err != nil {
 		return err
 	}
-	if _, err := db.Lookup(m.cfg.OSID); err != nil {
-		return fmt.Errorf("OS %q not found in osinfo database %s: %w", m.cfg.OSID, path, err)
+	cat := m.catalog.Snapshot()
+	for _, image := range cat.Images {
+		if _, err := db.Lookup(image.OSID); err != nil {
+			return fmt.Errorf("image %q: OS %q not found in osinfo database %s: %w", image.ID, image.OSID, path, err)
+		}
+		if _, err := storage.InspectImage(image.Path); err != nil {
+			return fmt.Errorf("image %q: %w", image.ID, err)
+		}
 	}
-	info, err := storage.InspectImage(m.cfg.BaseImage)
-	if err != nil {
-		return err
+	if cat.Mode == catalog.ModePool {
+		total := 0
+		for _, profile := range cat.Profiles {
+			total += profile.PoolSize
+		}
+		if total > m.alloc.Usable() {
+			return fmt.Errorf("profiles request %d VMs but the IP range only has %d usable addresses", total, m.alloc.Usable())
+		}
 	}
 	m.db = db
 	m.osinfoPath = path
-	m.baseInfo = info
 	m.prepared = true
 	m.logger.Info("storage ready",
 		"pool", m.cfg.StoragePool,
 		"dir", m.cfg.StorageDir,
 		"osinfo_db", path,
-		"base_image", m.cfg.BaseImage,
-		"base_format", info.Format,
-		"base_virtual_size", humanBytes(info.VirtualSize),
+		"images", len(cat.Images),
+		"profiles", len(cat.Profiles),
 	)
+	for _, image := range cat.Images {
+		m.logger.Info("catalog image", "id", image.ID, "os", image.OSID, "arch", image.Arch, "path", image.Path)
+	}
+	for _, profile := range cat.Profiles {
+		m.logger.Info("catalog profile",
+			"name", profile.Name,
+			"labels", strings.Join(profile.Labels, ","),
+			"image", profile.ImageID,
+			"vcpus", profile.VCPUs,
+			"memory_mb", profile.MemoryMB,
+			"disk_gb", profile.DiskGB,
+			"pool_size", profile.PoolSize,
+		)
+	}
 	return nil
 }
 
@@ -177,21 +215,51 @@ func (m *Manager) ensureStorageLocked() error {
 	return nil
 }
 
-// Create provisions one runner VM immediately and returns it.  The VM has a
-// cloud-init seed with a static IP address, and its single-purpose runner
-// daemon powers the guest off when its one job has finished.
-func (m *Manager) Create(ctx context.Context) (Instance, error) {
+// Create provisions one VM for the named profile.  An empty profile selects
+// the first catalog profile.
+func (m *Manager) Create(ctx context.Context, profileName string) (Instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.prepareLocked(); err != nil {
 		return Instance{}, err
 	}
-	return m.createLocked(ctx)
+	profile, err := m.selectProfileLocked(profileName)
+	if err != nil {
+		return Instance{}, err
+	}
+	return m.createLocked(ctx, profile, nil)
 }
 
-func (m *Manager) createLocked(ctx context.Context) (Instance, error) {
+func (m *Manager) selectProfileLocked(name string) (catalog.Profile, error) {
+	cat := m.catalog.Snapshot()
+	if strings.TrimSpace(name) != "" {
+		profile, ok := cat.Profile(strings.TrimSpace(name))
+		if !ok {
+			return catalog.Profile{}, fmt.Errorf("%w: profile %q", catalog.ErrNotFound, name)
+		}
+		return profile, nil
+	}
+	if len(cat.Profiles) == 0 {
+		return catalog.Profile{}, errors.New("no profiles are configured; add one in the management UI")
+	}
+	return cat.Profiles[0], nil
+}
+
+func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job *JobRequest) (Instance, error) {
 	if err := ctx.Err(); err != nil {
 		return Instance{}, err
+	}
+
+	cat := m.catalog.Snapshot()
+	if cat.MaxVMs > 0 && len(m.store.List()) >= cat.MaxVMs {
+		return Instance{}, fmt.Errorf("%w: max %d", ErrMaxVMs, cat.MaxVMs)
+	}
+	if job != nil && cat.Mode == catalog.ModeOnDemand && profile.PoolSize > 0 && m.profileCountLocked(profile.Name) >= profile.PoolSize {
+		return Instance{}, fmt.Errorf("%w: profile %s allows %d", ErrProfileCapacity, profile.Name, profile.PoolSize)
+	}
+	image, ok := cat.Image(profile.ImageID)
+	if !ok {
+		return Instance{}, fmt.Errorf("profile %q references unknown image %q", profile.Name, profile.ImageID)
 	}
 
 	ip, err := m.alloc.Allocate(m.usedIPs())
@@ -214,44 +282,66 @@ func (m *Manager) createLocked(ctx context.Context) (Instance, error) {
 	rootVolume := name + "-root.qcow2"
 	seedVolume := name + "-seed.iso"
 
+	arch := image.Arch
+	if arch == "" {
+		arch = m.cfg.ArchForOSInfo()
+	}
+	memoryMB := profile.MemoryMB
+	if memoryMB == 0 {
+		memoryMB = m.cfg.MemoryMB
+	}
+	vcpus := profile.VCPUs
+	if vcpus == 0 {
+		vcpus = m.cfg.VCPUs
+	}
+	diskGB := profile.DiskGB
+	if diskGB == 0 {
+		diskGB = m.cfg.DiskGB
+	}
+
 	spec := vm.Spec{
 		Name:        name,
 		UUID:        uuid,
-		OSID:        m.cfg.OSID,
-		Arch:        m.cfg.ArchForOSInfo(),
+		OSID:        image.OSID,
+		Arch:        arch,
 		DomainType:  m.cfg.DomainType,
 		Bridge:      m.cfg.Bridge,
 		Network:     m.cfg.Network,
 		NICModel:    m.cfg.NICModel,
 		MAC:         mac,
 		MTU:         m.cfg.MTU,
-		MemoryBytes: m.cfg.MemoryMB << 20,
-		VCPUs:       m.cfg.VCPUs,
-		DiskBytes:   m.cfg.DiskGB << 30,
+		MemoryBytes: memoryMB << 20,
+		VCPUs:       vcpus,
+		DiskBytes:   diskGB << 30,
 		StoragePool: m.cfg.StoragePool,
 		RootVolume:  rootVolume,
 		SeedVolume:  seedVolume,
 	}
 
-	profile, err := vm.ResolveProfile(m.db, spec)
+	osProfile, err := vm.ResolveProfile(m.db, spec)
 	if err != nil {
 		return Instance{}, err
 	}
-	diskBytes := profile.DiskSize
-	if m.cfg.DiskGB > 0 {
-		diskBytes = m.cfg.DiskGB << 30
-		if diskBytes < profile.DiskSize {
+	diskBytes := osProfile.DiskSize
+	if diskGB > 0 {
+		diskBytes = diskGB << 30
+		if diskBytes < osProfile.DiskSize {
 			m.logger.Warn("configured disk is smaller than the osinfo recommendation",
-				"vm", name, "configured", humanBytes(diskBytes), "osinfo", humanBytes(profile.DiskSize))
+				"vm", name, "configured", humanBytes(diskBytes), "osinfo", humanBytes(osProfile.DiskSize))
 		}
 	}
 
-	base, err := m.storage.EnsureBase(m.cfg.BaseImage, m.cfg.OSID, m.cfg.ArchForOSInfo())
+	base, err := m.storage.EnsureBase(image.Path, image.OSID, arch)
 	if err != nil {
 		return Instance{}, err
 	}
 
-	files, err := m.seedFiles(name, uuid, ip, mac)
+	runner := m.runnerFor(profile.Labels)
+	packages := image.Packages
+	if packages == nil {
+		packages = m.cfg.CloudInitPackages
+	}
+	files, err := m.seedFiles(name, uuid, ip, mac, runner, packages)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -272,7 +362,7 @@ func (m *Manager) createLocked(ctx context.Context) (Instance, error) {
 
 	spec.RootPath = rootVolumeInfo.Path
 	spec.SeedPath = seedVolumeInfo.Path
-	built, err := vm.BuildProfile(profile, spec)
+	built, err := vm.BuildProfile(osProfile, spec)
 	if err != nil {
 		m.deleteVolumes(seedVolumeInfo.Name, rootVolumeInfo.Name)
 		return Instance{}, err
@@ -291,12 +381,21 @@ func (m *Manager) createLocked(ctx context.Context) (Instance, error) {
 		MAC:        mac,
 		PrefixLen:  m.alloc.PrefixLen(),
 		Gateway:    m.cfg.IPGateway,
-		OSID:       m.cfg.OSID,
+		OSID:       image.OSID,
+		JobID:      jobID(job),
+		RunID:      runID(job),
+		Repo:       repo(job),
+		ImageID:    image.ID,
+		Profile:    profile.Name,
+		Labels:     append([]string(nil), profile.Labels...),
+		VCPUs:      osProfile.VCPUs,
+		MemoryMB:   osProfile.Memory >> 20,
+		DiskGB:     diskBytes >> 30,
 		Pool:       m.cfg.StoragePool,
 		RootVolume: rootVolumeInfo.Name,
 		SeedVolume: seedVolumeInfo.Name,
 		CreatedAt:  time.Now().UTC(),
-		Runner:     m.runner != nil && !m.cfg.JobEnabled(),
+		Runner:     runner != nil,
 	}
 	if err := m.store.Add(inst); err != nil {
 		_ = m.backend.DestroyAndUndefine(ctx, name, 0)
@@ -306,20 +405,21 @@ func (m *Manager) createLocked(ctx context.Context) (Instance, error) {
 
 	m.logger.Info("created runner VM",
 		"vm", inst.Name,
+		"profile", inst.Profile,
+		"image", inst.ImageID,
 		"ip", inst.IP,
 		"mac", inst.MAC,
 		"os", inst.OSID,
 		"disk", humanBytes(diskBytes),
-		"memory", humanBytes(profile.Memory),
-		"vcpus", profile.VCPUs,
+		"memory", humanBytes(osProfile.Memory),
+		"vcpus", osProfile.VCPUs,
+		"labels", strings.Join(inst.Labels, ","),
 		"runner", inst.Runner,
-		"root_volume", inst.RootVolume,
-		"seed_volume", inst.SeedVolume,
 	)
 	return inst, nil
 }
 
-func (m *Manager) seedFiles(name, uuid string, ip netip.Addr, mac string) (map[string][]byte, error) {
+func (m *Manager) seedFiles(name, uuid string, ip netip.Addr, mac string, runner *cloudinit.Runner, packages []string) (map[string][]byte, error) {
 	opts := &cloudinit.Options{
 		Hostname:      name,
 		InstanceID:    "gav-" + uuid,
@@ -331,20 +431,20 @@ func (m *Manager) seedFiles(name, uuid string, ip netip.Addr, mac string) (map[s
 		MTU:           m.cfg.MTU,
 		RunnerSudo:    m.cfg.RunnerSudo,
 		DebugHold:     m.cfg.DebugHold,
-		Packages:      m.cfg.CloudInitPackages,
+		Packages:      packages,
 		PackageUpdate: m.cfg.CloudInitPackageUpdate,
 	}
 	if m.cfg.JobEnabled() {
 		opts.JobScript = m.cfg.JobScriptContent
-	} else if m.runner != nil {
-		opts.Runner = m.runner
+	} else if runner != nil {
+		opts.Runner = runner
 	}
 	return opts.Files()
 }
 
-// Reconcile reaps finished/expired VMs and creates replacements up to
-// GAV_POOL_SIZE.  A failed reap is retried on the next tick instead of being
-// forgotten, so the state file never leaks volumes silently.
+// Reconcile reaps finished/expired VMs and creates replacements so that every
+// profile has its PoolSize of VMs.  A failed reap is retried on the next tick
+// instead of being forgotten, so the state file never leaks volumes silently.
 func (m *Manager) Reconcile(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -385,18 +485,232 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		}
 	}
 
-	for i := m.store.Len(); i < m.cfg.PoolSize; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil
+	cat := m.catalog.Snapshot()
+	counts := make(map[string]int, len(cat.Profiles))
+	for _, inst := range m.store.List() {
+		profile := inst.Profile
+		if profile == "" {
+			profile = "default"
 		}
-		inst, err := m.createLocked(ctx)
-		if err != nil {
-			m.logger.Error("could not create runner VM", "error", err)
-			break
+		counts[profile]++
+	}
+
+	totalNeeded := 0
+	for _, profile := range cat.Profiles {
+		totalNeeded += profile.PoolSize
+	}
+	if cat.Mode == catalog.ModePool && totalNeeded > m.alloc.Usable() {
+		return fmt.Errorf("profiles request %d VMs but the IP range only has %d usable addresses", totalNeeded, m.alloc.Usable())
+	}
+
+	switch cat.Mode {
+	case catalog.ModePool:
+		for _, profile := range cat.Profiles {
+			for counts[profile.Name] < profile.PoolSize {
+				if err := ctx.Err(); err != nil {
+					return nil
+				}
+				if cat.MaxVMs > 0 && len(m.store.List()) >= cat.MaxVMs {
+					return nil
+				}
+				inst, err := m.createLocked(ctx, profile, nil)
+				if err != nil {
+					m.logger.Error("could not create runner VM", "profile", profile.Name, "error", err)
+					break
+				}
+				counts[profile.Name]++
+				m.logger.Info("pool replenished", "vm", inst.Name, "profile", profile.Name, "ip", inst.IP)
+			}
 		}
-		m.logger.Info("pool replenished", "vm", inst.Name, "ip", inst.IP)
+	default:
+		m.processPendingLocked(ctx)
 	}
 	return nil
+}
+
+// RequestJob queues a queued Gitea job.  It returns quickly; Reconcile creates
+// the VM on the next tick (or as soon as capacity allows).
+func (m *Manager) RequestJob(ctx context.Context, request JobRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.prepareLocked(); err != nil {
+		return err
+	}
+	cat := m.catalog.Snapshot()
+	if cat.Mode != catalog.ModeOnDemand {
+		return ErrNotOnDemand
+	}
+	if request.ID == 0 {
+		return errors.New("job id is required")
+	}
+	for _, inst := range m.store.List() {
+		if inst.JobID == request.ID {
+			return nil
+		}
+	}
+	for _, pending := range m.store.Pending() {
+		if pending.ID == request.ID {
+			return nil
+		}
+	}
+	if _, ok := matchProfile(cat.Profiles, request.Labels); !ok {
+		return fmt.Errorf("%w: labels %s", ErrNoProfile, strings.Join(request.Labels, ","))
+	}
+	request.EnqueuedAt = time.Now().UTC()
+	if err := m.store.AddPending(request); err != nil {
+		return err
+	}
+	m.logger.Info("queued job for a new VM",
+		"job_id", request.ID,
+		"run_id", request.RunID,
+		"repo", request.Repo,
+		"labels", strings.Join(request.Labels, ","),
+	)
+	return nil
+}
+
+// CompleteJob removes any pending request and destroys the VM that ran the
+// job.  It is safe to call for jobs without a VM.
+func (m *Manager) CompleteJob(ctx context.Context, jobID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.ensureStorageLocked(); err != nil {
+		return err
+	}
+
+	if err := m.store.RemovePending(jobID); err != nil {
+		return err
+	}
+	m.logger.Info("removed queued job", "job_id", jobID)
+
+	for _, inst := range m.store.List() {
+		if inst.JobID != jobID {
+			continue
+		}
+		if err := m.backend.DestroyAndUndefine(ctx, inst.Name, m.cfg.ShutdownGrace); err != nil {
+			return err
+		}
+		if err := m.cleanupInstance(inst); err != nil {
+			return err
+		}
+		m.logger.Info("deleted VM for completed job", "job_id", jobID, "vm", inst.Name)
+		return nil
+	}
+	return nil
+}
+
+// processPendingLocked creates VMs for queued jobs while capacity allows.
+func (m *Manager) processPendingLocked(ctx context.Context) {
+	pending := m.store.Pending()
+	if len(pending) == 0 {
+		return
+	}
+	cat := m.catalog.Snapshot()
+	for _, request := range pending {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		// The job may already be running in a VM (e.g. after a restart).
+		alreadyRunning := false
+		for _, inst := range m.store.List() {
+			if inst.JobID == request.ID {
+				alreadyRunning = true
+				break
+			}
+		}
+		if alreadyRunning {
+			_ = m.store.RemovePending(request.ID)
+			continue
+		}
+		profile, ok := matchProfile(cat.Profiles, request.Labels)
+		if !ok {
+			m.logger.Warn("dropping queued job: no matching profile", "job_id", request.ID, "labels", strings.Join(request.Labels, ","))
+			_ = m.store.RemovePending(request.ID)
+			continue
+		}
+		if cat.MaxVMs > 0 && len(m.store.List()) >= cat.MaxVMs {
+			return
+		}
+		if cat.Mode == catalog.ModeOnDemand && profile.PoolSize > 0 && m.profileCountLocked(profile.Name) >= profile.PoolSize {
+			continue
+		}
+		job := request
+		inst, err := m.createLocked(ctx, profile, &job)
+		if err != nil {
+			if errors.Is(err, ErrMaxVMs) || errors.Is(err, ErrProfileCapacity) {
+				continue
+			}
+			m.logger.Error("could not create VM for queued job", "job_id", request.ID, "error", err)
+			continue
+		}
+		if err := m.store.RemovePending(request.ID); err != nil {
+			m.logger.Error("could not remove queued job", "job_id", request.ID, "error", err)
+		}
+		m.logger.Info("created on-demand VM for job",
+			"vm", inst.Name,
+			"job_id", request.ID,
+			"profile", profile.Name,
+			"labels", strings.Join(inst.Labels, ","),
+		)
+	}
+}
+
+// PendingJobs returns the queued job requests (for the API/UI).
+func (m *Manager) PendingJobs() []JobRequest {
+	return m.store.Pending()
+}
+
+func (m *Manager) profileCountLocked(name string) int {
+	count := 0
+	for _, inst := range m.store.List() {
+		if inst.Profile == name {
+			count++
+		}
+	}
+	return count
+}
+
+func jobID(job *JobRequest) int64 {
+	if job == nil {
+		return 0
+	}
+	return job.ID
+}
+
+func runID(job *JobRequest) int64 {
+	if job == nil {
+		return 0
+	}
+	return job.RunID
+}
+
+func repo(job *JobRequest) string {
+	if job == nil {
+		return ""
+	}
+	return job.Repo
+}
+
+// matchProfile returns the first profile whose labels intersect the job's
+// labels.  Gitea sends bare labels (ubuntu-24.04); profiles store the
+// host-mode form (ubuntu-24.04:host).
+func matchProfile(profiles []catalog.Profile, jobLabels []string) (catalog.Profile, bool) {
+	wanted := make(map[string]struct{}, len(jobLabels))
+	for _, label := range jobLabels {
+		label = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(label), ":host")))
+		if label != "" {
+			wanted[label] = struct{}{}
+		}
+	}
+	for _, profile := range profiles {
+		for _, label := range profile.Labels {
+			name := strings.ToLower(strings.TrimSuffix(label, ":host"))
+			if _, ok := wanted[name]; ok {
+				return profile, true
+			}
+		}
+	}
+	return catalog.Profile{}, false
 }
 
 func (m *Manager) reapLocked(ctx context.Context, inst Instance) error {
@@ -447,7 +761,7 @@ func (m *Manager) Destroy(ctx context.Context, name string) error {
 	inst, tracked := m.store.Get(name)
 	if !tracked {
 		if _, err := m.backend.State(name); errors.Is(err, vm.ErrDomainNotFound) {
-			return fmt.Errorf("VM %q is not managed by gitea-actions-vm", name)
+			return fmt.Errorf("%w: %q", ErrInstanceNotFound, name)
 		}
 		return m.backend.DestroyAndUndefine(ctx, name, m.cfg.ShutdownGrace)
 	}
@@ -503,28 +817,38 @@ func (m *Manager) Run(ctx context.Context) error {
 }
 
 func (m *Manager) logFleetSettings() {
+	cat := m.catalog.Snapshot()
 	attrs := []any{
-		"pool_size", m.cfg.PoolSize,
 		"network", m.cfg.NetworkDescription(),
 		"ip_range", m.cfg.IPRange,
 		"ip_cidr", m.cfg.IPCIDR,
 		"gateway", m.cfg.IPGateway,
 		"dns", strings.Join(m.cfg.DNS(), ","),
-		"os", m.cfg.OSID,
+		"images", len(cat.Images),
+		"profiles", len(cat.Profiles),
+		"mode", cat.Mode,
+		"max_vms", cat.MaxVMs,
 		"max_lifetime", m.cfg.MaxLifetime.String(),
+		"catalog", m.catalog.Path(),
 	}
-	if m.runner != nil {
+	if m.cfg.RunnerEnabled() {
 		attrs = append(attrs,
-			"gitea_url", m.runner.InstanceURL,
-			"runner_labels", strings.Join(m.runner.Labels, ","),
+			"gitea_url", m.cfg.GiteaURL,
 			"runner_version", m.cfg.RunnerVersion,
-			"runner_ephemeral", m.runner.Ephemeral,
 		)
 	}
 	if m.cfg.JobEnabled() {
 		attrs = append(attrs, "job_script", m.cfg.JobScript)
 	}
 	m.logger.Info("fleet configuration", attrs...)
+	for _, profile := range cat.Profiles {
+		m.logger.Info("profile",
+			"name", profile.Name,
+			"labels", strings.Join(profile.Labels, ","),
+			"image", profile.ImageID,
+			"pool_size", profile.PoolSize,
+		)
+	}
 }
 
 func (m *Manager) usedIPs() map[netip.Addr]struct{} {
@@ -617,4 +941,37 @@ func (m *Manager) NetworkExists(name string) (bool, error) {
 // will run.
 func RunnerFromConfig(cfg *config.Config) *cloudinit.Runner {
 	return runnerFromConfig(cfg)
+}
+
+// ErrInstanceNotFound is returned when a destroy request names a VM that is
+// not managed by this controller.
+var ErrInstanceNotFound = errors.New("instance not found")
+
+// ErrMaxVMs is returned when GAV_MAX_VMS (or the catalog maxVms) is reached.
+var ErrMaxVMs = errors.New("maximum number of VMs reached")
+
+// ErrProfileCapacity is returned when an on-demand profile already has its
+// per-profile concurrency limit of VMs.
+var ErrProfileCapacity = errors.New("profile concurrency limit reached")
+
+// ErrNoProfile is returned when a job's labels do not match any profile.
+var ErrNoProfile = errors.New("no profile matches the job labels")
+
+// ErrNotOnDemand is returned when a job webhook arrives in pool mode.
+var ErrNotOnDemand = errors.New("job webhooks are only used in on-demand mode")
+
+// JobRequest describes a queued Gitea Actions job that needs a VM.  VMs are
+// created on demand and are associated with the job so a completion webhook
+// can always delete them.
+type JobRequest struct {
+	ID         int64     `json:"id"`
+	RunID      int64     `json:"runId,omitempty"`
+	Repo       string    `json:"repo,omitempty"`
+	Labels     []string  `json:"labels,omitempty"`
+	EnqueuedAt time.Time `json:"enqueuedAt,omitempty"`
+}
+
+// Instances returns a snapshot of the managed instances.
+func (m *Manager) Instances() []Instance {
+	return m.store.List()
 }

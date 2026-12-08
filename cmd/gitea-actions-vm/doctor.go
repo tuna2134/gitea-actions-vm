@@ -66,13 +66,6 @@ func cmdDoctor(args []string) error {
 		add("osinfo database", true, fmt.Sprintf("%s (%s)", dbPath, cfg.OSID))
 	}
 
-	// Base image inspection (no upload).
-	if info, err := storage.InspectImage(cfg.BaseImage); err != nil {
-		add("base image", false, err.Error())
-	} else {
-		add("base image", true, fmt.Sprintf("%s (%s, virtual %s)", cfg.BaseImage, info.Format, humanBytes(info.VirtualSize)))
-	}
-
 	// IP pool.
 	if alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude); err != nil {
 		add("ip pool", false, err.Error())
@@ -101,6 +94,17 @@ func cmdDoctor(args []string) error {
 		return errors.New("doctor found problems")
 	}
 	defer manager.Close()
+
+	catalogSnapshot := manager.Catalog().Snapshot()
+	add("catalog", true, fmt.Sprintf("%s (%d images, %d profiles)", cfg.CatalogFile, len(catalogSnapshot.Images), len(catalogSnapshot.Profiles)))
+	add("scheduling", true, fmt.Sprintf("%s (maxVms %d)", catalogSnapshot.Mode, catalogSnapshot.MaxVMs))
+	for _, image := range catalogSnapshot.Images {
+		if info, err := storage.InspectImage(image.Path); err != nil {
+			add("image "+image.ID, false, err.Error())
+		} else {
+			add("image "+image.ID, true, fmt.Sprintf("%s (%s, virtual %s)", image.Path, info.Format, humanBytes(info.VirtualSize)))
+		}
+	}
 
 	if err := manager.Prepare(); err != nil {
 		add("libvirt", true, cfg.LibvirtURI)
