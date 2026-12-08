@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -105,6 +106,7 @@ The most important ones:
   GAV_IP_CIDR                  subnet of the runner VMs
   GAV_IP_RANGE                 addresses handed out to VMs
   GAV_IP_GATEWAY, GAV_IP_DNS   default route and resolvers
+  GAV_DHCP                     use DHCP instead of the static IP range
   GAV_BASE_IMAGE               local cloud image (qcow2) to upload
   GAV_POOL_SIZE                number of warm runner VMs (default 1)
   GAV_GITEA_URL                Gitea URL used by the in-VM runner
@@ -228,16 +230,29 @@ func cmdCreate(args []string) error {
 		fmt.Printf("labels:   %s\n", strings.Join(inst.Labels, ","))
 	}
 	fmt.Printf("resources: %d vCPU / %d MiB / %d GiB\n", inst.VCPUs, inst.MemoryMB, inst.DiskGB)
-	fmt.Printf("ip:       %s\n", inst.IP)
+	if inst.DHCP {
+		fmt.Printf("ip:       DHCP\n")
+	} else {
+		fmt.Printf("ip:       %s\n", inst.IP)
+	}
 	fmt.Printf("mac:      %s\n", inst.MAC)
-	fmt.Printf("gateway:  %s\n", inst.Gateway)
+	if inst.Gateway != "" {
+		fmt.Printf("gateway:  %s\n", inst.Gateway)
+	}
 	fmt.Printf("os:       %s\n", inst.OSID)
 	fmt.Printf("rootvol:  %s/%s\n", inst.Pool, inst.RootVolume)
 	fmt.Printf("seedvol:  %s/%s\n", inst.Pool, inst.SeedVolume)
-	fmt.Printf("ssh:      ssh %s@%s\n", cfg.RunnerUser, inst.IP)
+	if inst.DHCP {
+		fmt.Printf("ssh:      address assigned by DHCP (unknown to the controller)\n")
+	} else {
+		fmt.Printf("ssh:      ssh %s@%s\n", cfg.RunnerUser, inst.IP)
+	}
 	fmt.Printf("console:  virsh console %s   (exit with Ctrl+]\n", inst.Name)
 
 	if *wait {
+		if inst.DHCP {
+			return errors.New("--wait is not supported for DHCP VMs (the controller does not know the lease address)")
+		}
 		address := net.JoinHostPort(inst.IP, "22")
 		if err := waitForTCP(ctx, address, *timeout); err != nil {
 			return fmt.Errorf("waiting for %s: %w", address, err)
@@ -292,8 +307,12 @@ func cmdList(args []string) error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tPROFILE\tSTATE\tIP\tMAC\tOS\tRUNNER\tAGE")
 	for _, r := range rows {
+		ip := r.IP
+		if r.DHCP {
+			ip = "DHCP"
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
-			r.Name, r.Profile, r.State, r.IP, r.MAC, r.OSID, r.Runner, r.AgeString())
+			r.Name, r.Profile, r.State, ip, r.MAC, r.OSID, r.Runner, r.AgeString())
 	}
 	if len(rows) == 0 {
 		fmt.Fprintln(tw, "(no runner VMs; start `gitea-actions-vm run` or `create`)")
@@ -398,28 +417,44 @@ func cmdRender(args []string) error {
 	if diskGB == 0 {
 		diskGB = cfg.DiskGB
 	}
-	alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude)
+	net, err := pool.ResolveNetwork(cfg, profile)
 	if err != nil {
 		return err
 	}
-	ip, err := alloc.Allocate(nil)
-	if err != nil {
-		return err
-	}
-	mac, err := alloc.MAC(ip)
-	if err != nil {
-		return err
-	}
-
 	const name = "gav-render"
+	var (
+		ip      netip.Addr
+		mac     string
+		address string
+	)
+	if net.DHCP {
+		mac, err = ipam.MACFromSeed(cfg.MACPrefix, name)
+		if err != nil {
+			return err
+		}
+	} else {
+		alloc, err := net.Allocator(cfg.MACPrefix)
+		if err != nil {
+			return err
+		}
+		ip, err = alloc.Allocate(nil)
+		if err != nil {
+			return err
+		}
+		mac, err = alloc.MAC(ip)
+		if err != nil {
+			return err
+		}
+		address = alloc.AddressCIDR(ip)
+	}
 	spec := vm.Spec{
 		Name:        name,
 		UUID:        "00000000-0000-4000-8000-000000000000",
 		OSID:        image.OSID,
 		Arch:        image.Arch,
 		DomainType:  cfg.DomainType,
-		Bridge:      cfg.Bridge,
-		Network:     cfg.Network,
+		Bridge:      net.Bridge,
+		Network:     net.Network,
 		NICModel:    cfg.NICModel,
 		MAC:         mac,
 		MTU:         cfg.MTU,
@@ -439,7 +474,11 @@ func cmdRender(args []string) error {
 
 	if *only == "all" || *only == "domain" {
 		fmt.Printf("# osinfo database: %s\n", dbPath)
-		fmt.Printf("# ip: %s  mac: %s  network: %s\n", ip, mac, cfg.NetworkDescription())
+		ipLabel := "dhcp"
+		if ip.IsValid() {
+			ipLabel = ip.String()
+		}
+		fmt.Printf("# ip: %s  mac: %s  network: %s\n", ipLabel, mac, net.Connection())
 		fmt.Println("=== domain.xml ===")
 		fmt.Print(built.XML)
 	}
@@ -462,9 +501,10 @@ func cmdRender(args []string) error {
 			InstanceID:    "gav-" + spec.UUID,
 			SSHKeys:       cfg.SSHAuthorizedKeys,
 			MAC:           mac,
-			Address:       alloc.AddressCIDR(ip),
-			Gateway:       cfg.IPGateway,
-			DNS:           cfg.DNS(),
+			DHCP:          net.DHCP,
+			Address:       address,
+			Gateway:       net.Gateway,
+			DNS:           net.DNS,
 			MTU:           cfg.MTU,
 			RunnerSudo:    cfg.RunnerSudo,
 			DebugHold:     cfg.DebugHold,
@@ -523,6 +563,7 @@ GAV_BASE_IMAGE=%s
 GAV_ARCH=%s
 GAV_BRIDGE=%s
 GAV_NETWORK=%s
+GAV_DHCP=%t
 GAV_IP_CIDR=%s
 GAV_IP_RANGE=%s
 GAV_IP_GATEWAY=%s
@@ -540,7 +581,7 @@ GAV_GITEA_WEBHOOK_SECRET=%s
 `,
 		cfg.LibvirtURI, cfg.StateDir, cfg.CatalogFile, cfg.StoragePool, cfg.StorageDir,
 		cfg.OSID, cfg.BaseImage, cfg.Arch,
-		cfg.Bridge, cfg.Network, cfg.IPCIDR, cfg.IPRange, cfg.IPGateway,
+		cfg.Bridge, cfg.Network, cfg.DHCP, cfg.IPCIDR, cfg.IPRange, cfg.IPGateway,
 		strings.Join(cfg.DNS(), ","), cfg.MACPrefix,
 		cfg.PoolMode, cfg.MaxVMs, cfg.PoolSize, cfg.ReconcileInterval, cfg.MaxLifetime,
 		strings.Join(cfg.RunnerLabels, ","), cfg.GiteaURL, token, webhookSecret,

@@ -11,6 +11,7 @@
 package ipam
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/netip"
 	"strconv"
@@ -177,6 +178,20 @@ func (a *Allocator) MAC(addr netip.Addr) (string, error) {
 	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x",
 		a.macOLast[0], a.macOLast[1], a.macOLast[2],
 		octets[1], octets[2], octets[3]), nil
+}
+
+// MACFromSeed derives a deterministic MAC address from a seed (usually the
+// VM name or UUID).  It is used for DHCP profiles, where no static IP exists
+// to derive the address from.
+func MACFromSeed(prefix, seed string) (string, error) {
+	prefixBytes, err := parseMACPrefix(prefix)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x",
+		prefixBytes[0], prefixBytes[1], prefixBytes[2],
+		sum[0], sum[1], sum[2]), nil
 }
 
 func (a *Allocator) allocatable(addr netip.Addr, used map[netip.Addr]struct{}) bool {

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 	"sync"
 
 	"gitea-actions-vm/internal/config"
+	"gitea-actions-vm/internal/ipam"
 )
 
 // Version is the catalog schema version.
@@ -40,6 +42,8 @@ var (
 	profilePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 	labelNamePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 	packageNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+.:_@/=-]*$`)
+	// Linux interface names are limited to 15 characters.
+	bridgePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
 )
 
 // Image is a cloud image available to profiles.
@@ -59,13 +63,24 @@ type Image struct {
 // Profile is a runner class: Gitea labels plus the image and VM size used for
 // the VMs that register with those labels.
 type Profile struct {
-	Name     string   `json:"name"`
-	Labels   []string `json:"labels"`
-	ImageID  string   `json:"imageId"`
-	VCPUs    int      `json:"vcpus"`
-	MemoryMB uint64   `json:"memoryMb"`
-	DiskGB   uint64   `json:"diskGb"`
-	PoolSize int      `json:"poolSize"`
+	Name    string   `json:"name"`
+	Labels  []string `json:"labels"`
+	ImageID string   `json:"imageId"`
+	// Bridge overrides GAV_BRIDGE for VMs of this profile.  Empty means the
+	// global bridge (or libvirt network) is used.
+	Bridge string `json:"bridge,omitempty"`
+	// DHCP asks cloud-init to use DHCP instead of the static IP settings.
+	// When IPCIDR/IPRange/IPGateway are all empty and DHCP is false, the
+	// profile inherits the global GAV_DHCP / static configuration.
+	DHCP      bool     `json:"dhcp,omitempty"`
+	IPCIDR    string   `json:"ipCidr,omitempty"`
+	IPRange   string   `json:"ipRange,omitempty"`
+	IPGateway string   `json:"ipGateway,omitempty"`
+	IPDNS     []string `json:"ipDns,omitempty"`
+	VCPUs     int      `json:"vcpus"`
+	MemoryMB  uint64   `json:"memoryMb"`
+	DiskGB    uint64   `json:"diskGb"`
+	PoolSize  int      `json:"poolSize"`
 }
 
 // Catalog is the on-disk document.
@@ -95,6 +110,7 @@ func DefaultFromConfig(cfg *config.Config) Catalog {
 		Profiles: []Profile{{
 			Name:     "default",
 			Labels:   labels,
+			DHCP:     cfg.DHCP,
 			ImageID:  "default",
 			VCPUs:    cfg.VCPUs,
 			MemoryMB: cfg.MemoryMB,
@@ -237,6 +253,32 @@ func (c *Catalog) Validate() error {
 		}
 		if profile.PoolSize < 0 || profile.VCPUs < 0 || profile.MemoryMB < 0 || profile.DiskGB < 0 {
 			return fmt.Errorf("profile %q: resources must not be negative", profile.Name)
+		}
+		profile.Bridge = strings.TrimSpace(profile.Bridge)
+		if profile.Bridge != "" && !bridgePattern.MatchString(profile.Bridge) {
+			return fmt.Errorf("profile %q: invalid bridge %q", profile.Name, profile.Bridge)
+		}
+		profile.IPCIDR = strings.TrimSpace(profile.IPCIDR)
+		profile.IPRange = strings.ReplaceAll(strings.TrimSpace(profile.IPRange), " ", "")
+		profile.IPGateway = strings.TrimSpace(profile.IPGateway)
+		profile.IPDNS = compactStrings(profile.IPDNS)
+		for _, server := range profile.IPDNS {
+			if _, err := netip.ParseAddr(server); err != nil {
+				return fmt.Errorf("profile %q: invalid DNS server %q", profile.Name, server)
+			}
+		}
+		hasIP := profile.IPCIDR != "" || profile.IPRange != "" || profile.IPGateway != ""
+		allIP := profile.IPCIDR != "" && profile.IPRange != "" && profile.IPGateway != ""
+		if hasIP && !allIP {
+			return fmt.Errorf("profile %q: ipCidr, ipRange and ipGateway must be set together", profile.Name)
+		}
+		if profile.DHCP && hasIP {
+			return fmt.Errorf("profile %q: DHCP cannot be combined with static IP settings", profile.Name)
+		}
+		if allIP {
+			if _, err := ipam.NewAllocator(profile.IPRange, profile.IPCIDR, profile.IPGateway, "52:54:00", nil); err != nil {
+				return fmt.Errorf("profile %q: %w", profile.Name, err)
+			}
 		}
 		labels, err := NormalizeLabels(profile.Labels)
 		if err != nil {
@@ -508,6 +550,29 @@ func (s *Store) saveLockedValue(next Catalog) error {
 }
 
 func (s *Store) saveLocked() error { return s.saveLockedValue(s.cat) }
+
+func compactStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]struct{}{}
+	for _, value := range in {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 func cloneStrings(in []string) []string {
 	if in == nil {

@@ -2,6 +2,7 @@ package ipam
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -148,4 +149,28 @@ func itoa(value int) string {
 		value /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestMACFromSeed(t *testing.T) {
+	first, err := MACFromSeed("52:54:00", "gav-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := MACFromSeed("52:54:00", "gav-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("MAC is not deterministic: %s != %s", first, second)
+	}
+	if !strings.HasPrefix(first, "52:54:00:") {
+		t.Fatalf("MAC prefix not applied: %s", first)
+	}
+	other, err := MACFromSeed("52:54:00", "gav-5678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == other {
+		t.Fatalf("different seeds produced the same MAC: %s", first)
+	}
 }

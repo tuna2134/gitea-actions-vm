@@ -54,9 +54,13 @@ func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude)
-	if err != nil {
-		return nil, fmt.Errorf("IP configuration: %w", err)
+	var alloc *ipam.Allocator
+	if cfg.IPCIDR != "" || cfg.IPRange != "" || cfg.IPGateway != "" {
+		var err error
+		alloc, err = ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude)
+		if err != nil {
+			return nil, fmt.Errorf("IP configuration: %w", err)
+		}
 	}
 	store, err := OpenStore(cfg.StateDir)
 	if err != nil {
@@ -167,13 +171,20 @@ func (m *Manager) prepareLocked() error {
 			return fmt.Errorf("image %q: %w", image.ID, err)
 		}
 	}
-	if cat.Mode == catalog.ModePool {
-		total := 0
-		for _, profile := range cat.Profiles {
-			total += profile.PoolSize
+	for _, profile := range cat.Profiles {
+		net, err := ResolveNetwork(m.cfg, profile)
+		if err != nil {
+			return fmt.Errorf("profile %q: %w", profile.Name, err)
 		}
-		if total > m.alloc.Usable() {
-			return fmt.Errorf("profiles request %d VMs but the IP range only has %d usable addresses", total, m.alloc.Usable())
+		if net.DHCP {
+			continue
+		}
+		alloc, err := net.Allocator(m.cfg.MACPrefix)
+		if err != nil {
+			return fmt.Errorf("profile %q: %w", profile.Name, err)
+		}
+		if profile.PoolSize > alloc.Usable() {
+			return fmt.Errorf("profile %q requests %d VMs but its IP range only has %d usable addresses", profile.Name, profile.PoolSize, alloc.Usable())
 		}
 	}
 	m.db = db
@@ -262,14 +273,6 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 		return Instance{}, fmt.Errorf("profile %q references unknown image %q", profile.Name, profile.ImageID)
 	}
 
-	ip, err := m.alloc.Allocate(m.usedIPs())
-	if err != nil {
-		return Instance{}, err
-	}
-	mac, err := m.alloc.MAC(ip)
-	if err != nil {
-		return Instance{}, err
-	}
 	name, err := m.uniqueName()
 	if err != nil {
 		return Instance{}, err
@@ -277,6 +280,39 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	uuid, err := newUUID()
 	if err != nil {
 		return Instance{}, err
+	}
+	net, err := ResolveNetwork(m.cfg, profile)
+	if err != nil {
+		return Instance{}, err
+	}
+	var (
+		ip        netip.Addr
+		mac       string
+		address   string
+		gateway   string
+		prefixLen int
+	)
+	if net.DHCP {
+		mac, err = ipam.MACFromSeed(m.cfg.MACPrefix, name)
+		if err != nil {
+			return Instance{}, err
+		}
+	} else {
+		alloc, err := net.Allocator(m.cfg.MACPrefix)
+		if err != nil {
+			return Instance{}, err
+		}
+		ip, err = alloc.Allocate(m.usedIPsFor(net))
+		if err != nil {
+			return Instance{}, err
+		}
+		mac, err = alloc.MAC(ip)
+		if err != nil {
+			return Instance{}, err
+		}
+		address = alloc.AddressCIDR(ip)
+		gateway = net.Gateway
+		prefixLen = alloc.PrefixLen()
 	}
 
 	rootVolume := name + "-root.qcow2"
@@ -305,8 +341,8 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 		OSID:        image.OSID,
 		Arch:        arch,
 		DomainType:  m.cfg.DomainType,
-		Bridge:      m.cfg.Bridge,
-		Network:     m.cfg.Network,
+		Bridge:      net.Bridge,
+		Network:     net.Network,
 		NICModel:    m.cfg.NICModel,
 		MAC:         mac,
 		MTU:         m.cfg.MTU,
@@ -341,7 +377,7 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	if packages == nil {
 		packages = m.cfg.CloudInitPackages
 	}
-	files, err := m.seedFiles(name, uuid, ip, mac, runner, packages)
+	files, err := m.seedFiles(name, uuid, net, address, mac, runner, packages)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -374,19 +410,26 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 		return Instance{}, fmt.Errorf("starting runner VM: %w", err)
 	}
 
+	ipString := ""
+	if ip.IsValid() {
+		ipString = ip.String()
+	}
 	inst := Instance{
 		Name:       name,
 		UUID:       info.UUID,
-		IP:         ip.String(),
+		IP:         ipString,
 		MAC:        mac,
-		PrefixLen:  m.alloc.PrefixLen(),
-		Gateway:    m.cfg.IPGateway,
+		PrefixLen:  prefixLen,
+		Gateway:    gateway,
+		DHCP:       net.DHCP,
 		OSID:       image.OSID,
 		JobID:      jobID(job),
 		RunID:      runID(job),
 		Repo:       repo(job),
 		ImageID:    image.ID,
 		Profile:    profile.Name,
+		Bridge:     net.Bridge,
+		Network:    net.Network,
 		Labels:     append([]string(nil), profile.Labels...),
 		VCPUs:      osProfile.VCPUs,
 		MemoryMB:   osProfile.Memory >> 20,
@@ -414,20 +457,23 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 		"memory", humanBytes(osProfile.Memory),
 		"vcpus", osProfile.VCPUs,
 		"labels", strings.Join(inst.Labels, ","),
+		"bridge", inst.Bridge,
+		"network", inst.Network,
 		"runner", inst.Runner,
 	)
 	return inst, nil
 }
 
-func (m *Manager) seedFiles(name, uuid string, ip netip.Addr, mac string, runner *cloudinit.Runner, packages []string) (map[string][]byte, error) {
+func (m *Manager) seedFiles(name, uuid string, net ProfileNetwork, address, mac string, runner *cloudinit.Runner, packages []string) (map[string][]byte, error) {
 	opts := &cloudinit.Options{
 		Hostname:      name,
 		InstanceID:    "gav-" + uuid,
 		SSHKeys:       m.cfg.SSHAuthorizedKeys,
 		MAC:           mac,
-		Address:       m.alloc.AddressCIDR(ip),
-		Gateway:       m.cfg.IPGateway,
-		DNS:           m.cfg.DNS(),
+		DHCP:          net.DHCP,
+		Address:       address,
+		Gateway:       net.Gateway,
+		DNS:           net.DNS,
 		MTU:           m.cfg.MTU,
 		RunnerSudo:    m.cfg.RunnerSudo,
 		DebugHold:     m.cfg.DebugHold,
@@ -495,14 +541,6 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		counts[profile]++
 	}
 
-	totalNeeded := 0
-	for _, profile := range cat.Profiles {
-		totalNeeded += profile.PoolSize
-	}
-	if cat.Mode == catalog.ModePool && totalNeeded > m.alloc.Usable() {
-		return fmt.Errorf("profiles request %d VMs but the IP range only has %d usable addresses", totalNeeded, m.alloc.Usable())
-	}
-
 	switch cat.Mode {
 	case catalog.ModePool:
 		for _, profile := range cat.Profiles {
@@ -512,6 +550,22 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 				}
 				if cat.MaxVMs > 0 && len(m.store.List()) >= cat.MaxVMs {
 					return nil
+				}
+				net, err := ResolveNetwork(m.cfg, profile)
+				if err != nil {
+					m.logger.Error("could not resolve profile network", "profile", profile.Name, "error", err)
+					break
+				}
+				if !net.DHCP {
+					alloc, err := net.Allocator(m.cfg.MACPrefix)
+					if err != nil {
+						m.logger.Error("could not build profile IP pool", "profile", profile.Name, "error", err)
+						break
+					}
+					if counts[profile.Name] >= alloc.Usable() {
+						m.logger.Warn("profile IP range exhausted", "profile", profile.Name, "usable", alloc.Usable())
+						break
+					}
 				}
 				inst, err := m.createLocked(ctx, profile, nil)
 				if err != nil {
@@ -849,17 +903,6 @@ func (m *Manager) logFleetSettings() {
 			"pool_size", profile.PoolSize,
 		)
 	}
-}
-
-func (m *Manager) usedIPs() map[netip.Addr]struct{} {
-	used := make(map[netip.Addr]struct{})
-	for _, inst := range m.store.List() {
-		addr, err := netip.ParseAddr(inst.IP)
-		if err == nil {
-			used[addr] = struct{}{}
-		}
-	}
-	return used
 }
 
 func (m *Manager) uniqueName() (string, error) {

@@ -9,6 +9,7 @@ package cloudinit
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"text/template"
 	"time"
@@ -46,6 +47,7 @@ type Options struct {
 
 	// Network.  Address is formatted as 192.0.2.10/24.
 	MAC       string
+	DHCP      bool
 	Address   string
 	Gateway   string
 	DNS       []string
@@ -112,24 +114,41 @@ func (o *Options) MetaData() ([]byte, error) {
 // configures the NIC statically.  Static assignment (rather than DHCP) is
 // what makes GAV_IP_RANGE authoritative on plain bridges.
 func (o *Options) NetworkConfig() ([]byte, error) {
+	if strings.TrimSpace(o.MAC) == "" {
+		return nil, fmt.Errorf("cloud-init network: MAC address is required")
+	}
 	iface := o.Interface
 	if iface == "" {
 		iface = InterfaceName
 	}
 	ethernet := ethernetConfig{
-		Match:     ethernetMatch{MACAddress: strings.ToLower(o.MAC)},
-		SetName:   iface,
-		DHCP4:     false,
-		Addresses: []string{o.Address},
+		Match:   ethernetMatch{MACAddress: strings.ToLower(o.MAC)},
+		SetName: iface,
+		DHCP4:   o.DHCP,
 	}
-	if o.MTU > 0 {
+	if o.DHCP {
+		// DHCP supplies the address, default route and (unless overridden)
+		// the resolvers.
+		if len(o.DNS) > 0 {
+			ethernet.Nameservers = &nameservers{Addresses: o.DNS}
+		}
+	} else {
+		if strings.TrimSpace(o.Address) == "" {
+			return nil, fmt.Errorf("cloud-init network: static address is required when DHCP is disabled")
+		}
+		if o.MTU > 0 {
+			ethernet.MTU = o.MTU
+		}
+		ethernet.Addresses = []string{o.Address}
+		if o.Gateway != "" {
+			ethernet.Routes = []route{{To: "default", Via: o.Gateway}}
+		}
+		if len(o.DNS) > 0 {
+			ethernet.Nameservers = &nameservers{Addresses: o.DNS}
+		}
+	}
+	if o.MTU > 0 && o.DHCP {
 		ethernet.MTU = o.MTU
-	}
-	if o.Gateway != "" {
-		ethernet.Routes = []route{{To: "default", Via: o.Gateway}}
-	}
-	if len(o.DNS) > 0 {
-		ethernet.Nameservers = &nameservers{Addresses: o.DNS}
 	}
 
 	doc := networkConfig{

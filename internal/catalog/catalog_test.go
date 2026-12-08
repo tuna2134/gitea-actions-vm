@@ -249,3 +249,77 @@ func TestUpdateSettings(t *testing.T) {
 		t.Fatal("accepted a negative max")
 	}
 }
+
+func TestProfileBridge(t *testing.T) {
+	cat := DefaultFromConfig(testConfig())
+	cat.Profiles[0].Bridge = "br0"
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cat.Profiles[0].Bridge != "br0" {
+		t.Fatalf("bridge = %q", cat.Profiles[0].Bridge)
+	}
+
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	store, err := Open(path, ptr(DefaultFromConfig(testConfig())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := store.Snapshot().Profiles[0]
+	profile.Bridge = "br-test"
+	if err := store.UpsertProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Snapshot().Profiles[0].Bridge; got != "br-test" {
+		t.Fatalf("persisted bridge = %q", got)
+	}
+
+	bad := DefaultFromConfig(testConfig())
+	bad.Profiles[0].Bridge = "bad bridge"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("accepted a bridge name with a space")
+	}
+	bad.Profiles[0].Bridge = "this-name-is-way-too-long"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("accepted an interface name longer than 15 characters")
+	}
+}
+
+func TestProfileIPSettings(t *testing.T) {
+	cat := DefaultFromConfig(testConfig())
+	cat.Profiles[0].DHCP = true
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	cat = DefaultFromConfig(testConfig())
+	cat.Profiles[0].IPCIDR = "10.20.0.0/24"
+	cat.Profiles[0].IPRange = "10.20.0.100-10.20.0.110"
+	cat.Profiles[0].IPGateway = "10.20.0.1"
+	cat.Profiles[0].IPDNS = []string{"10.20.0.53", " 10.20.0.53 "}
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Profiles[0].IPDNS) != 1 {
+		t.Fatalf("DNS = %v", cat.Profiles[0].IPDNS)
+	}
+
+	bad := DefaultFromConfig(testConfig())
+	bad.Profiles[0].IPCIDR = "10.20.0.0/24"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("accepted a partial static IP configuration")
+	}
+
+	bad = DefaultFromConfig(testConfig())
+	bad.Profiles[0].DHCP = true
+	bad.Profiles[0].IPCIDR = "10.20.0.0/24"
+	bad.Profiles[0].IPRange = "10.20.0.100-10.20.0.110"
+	bad.Profiles[0].IPGateway = "10.20.0.1"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("accepted DHCP with static IP settings")
+	}
+}

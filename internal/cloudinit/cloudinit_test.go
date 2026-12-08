@@ -297,3 +297,36 @@ func TestPackagesAreRendered(t *testing.T) {
 		t.Errorf("packages = %v, want [git nodejs]", cc["packages"])
 	}
 }
+
+func TestNetworkConfigDHCP(t *testing.T) {
+	opts := testOptions()
+	opts.DHCP = true
+	opts.Address = ""
+	opts.Gateway = ""
+	opts.DNS = nil
+	data, err := opts.NetworkConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Version   int `yaml:"version"`
+		Ethernets map[string]struct {
+			DHCP4     bool     `yaml:"dhcp4"`
+			Addresses []string `yaml:"addresses"`
+			Routes    []route  `yaml:"routes"`
+		} `yaml:"ethernets"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	eth, ok := doc.Ethernets["eth0"]
+	if !ok {
+		t.Fatalf("no eth0 in network-config:\n%s", data)
+	}
+	if !eth.DHCP4 {
+		t.Errorf("dhcp4 = false:\n%s", data)
+	}
+	if len(eth.Addresses) != 0 || len(eth.Routes) != 0 {
+		t.Errorf("DHCP config contains static address/route:\n%s", data)
+	}
+}

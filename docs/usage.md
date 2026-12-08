@@ -53,6 +53,7 @@ export GAV_IP_CIDR=10.20.0.0/24
 export GAV_IP_RANGE=10.20.0.100-10.20.0.199
 export GAV_IP_GATEWAY=10.20.0.1
 export GAV_IP_DNS=10.20.0.1
+# DHCP を使う場合は GAV_DHCP=true（上の IP 3 つは不要）
 
 export GAV_BASE_IMAGE=/var/lib/libvirt/images/noble-server-cloudimg-amd64.img
 export GAV_OS_ID=ubuntu24.04
@@ -128,8 +129,18 @@ Gitea の `runs-on` ラベルごとに、使うイメージとリソースを決
 | 名前 | プロファイル名（例 `standard`） |
 | イメージ | 登録済みイメージ |
 | Gitea ラベル | カンマ区切り。`ubuntu-24.04` は `ubuntu-24.04:host` に正規化されます |
+| ブリッジ | このラベルの VM を接続する Linux ブリッジ（例 `br0`）。空欄なら `GAV_BRIDGE` / `GAV_NETWORK` |
+| DHCP | 有効にすると IP を DHCP から取得（IP の 3 項目は不要） |
+| IP CIDR / レンジ / ゲートウェイ | プロファイル専用の静的 IP 設定。3 つセットで指定し、空欄なら `GAV_IP_*` |
+| DNS | 空欄ならゲートウェイ / `GAV_IP_DNS` |
 | vCPU / メモリ / ディスク | `0` で osinfo の推奨値 |
 | プールサイズ | on-demand では **同時実行の上限**、pool では **維持台数**（0 は無制限） |
+
+`ブリッジ` を空欄にするとグローバル設定（`GAV_BRIDGE`、未設定なら
+`GAV_NETWORK` の libvirt ネットワーク）を使います。IP 設定もプロファイルごとに
+分けられ、CIDR・レンジ・ゲートウェイを 3 つとも空欄にすると `GAV_IP_*` を、
+指定するとそのサブネットを使います。`DHCP` を有効にすると IP は DHCP サーバから
+取得します。
 
 ラベルを分ければ、同じ Gitea で「小型ラベル」「大型ラベル」を運用できます。
 

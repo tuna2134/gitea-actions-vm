@@ -79,6 +79,8 @@ func (f *fakeFleet) Destroy(_ context.Context, name string) error {
 	return nil
 }
 
+func (f *fakeFleet) ValidateProfile(catalog.Profile) error { return nil }
+
 func (f *fakeFleet) RequestJob(_ context.Context, request pool.JobRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -440,7 +442,16 @@ func TestCatalogEndpoints(t *testing.T) {
 		}
 	}
 
-	body = `{"name":"large","labels":["ubuntu-24.04"],"imageId":"ubuntu","vcpus":4,"memoryMb":4096,"diskGb":40,"poolSize":1}`
+	body = `{"name":"large","labels":["ubuntu-24.04"],"imageId":"ubuntu","bridge":"br0","vcpus":4,"memoryMb":4096,"diskGb":40,"poolSize":1}`
+	rec = doRequestJSON(t, handler, http.MethodPost, "/api/v1/profiles", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("add profile status = %d, body = %s", rec.Code, rec.Body)
+	}
+	body = `{"name":"dhcp","labels":["dhcp"],"imageId":"ubuntu","dhcp":true,"poolSize":0}`
+	rec = doRequestJSON(t, handler, http.MethodPost, "/api/v1/profiles", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("add dhcp profile status = %d, body = %s", rec.Code, rec.Body)
+	}
 	rec = doRequestJSON(t, handler, http.MethodPost, "/api/v1/profiles", body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("add profile status = %d, body = %s", rec.Code, rec.Body)
@@ -452,10 +463,18 @@ func TestCatalogEndpoints(t *testing.T) {
 	}
 	found := false
 	for _, profile := range profiles {
+		if profile.Name == "dhcp" {
+			if !profile.DHCP {
+				t.Errorf("dhcp profile has DHCP=false")
+			}
+		}
 		if profile.Name == "large" {
 			found = true
 			if len(profile.Labels) != 1 || profile.Labels[0] != "ubuntu-24.04:host" {
 				t.Errorf("labels = %v", profile.Labels)
+			}
+			if profile.Bridge != "br0" {
+				t.Errorf("bridge = %q", profile.Bridge)
 			}
 		}
 	}
@@ -471,6 +490,9 @@ func TestCatalogEndpoints(t *testing.T) {
 
 	if rec := doRequest(t, handler, http.MethodDelete, "/api/v1/profiles/large", nil); rec.Code != http.StatusOK {
 		t.Fatalf("delete profile status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if rec := doRequest(t, handler, http.MethodDelete, "/api/v1/profiles/dhcp", nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete dhcp profile status = %d, body = %s", rec.Code, rec.Body)
 	}
 	if rec := doRequest(t, handler, http.MethodDelete, "/api/v1/images/ubuntu", nil); rec.Code != http.StatusOK {
 		t.Fatalf("delete image status = %d, body = %s", rec.Code, rec.Body)

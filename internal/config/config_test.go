@@ -14,7 +14,7 @@ func clearEnv(t *testing.T) {
 		"GAV_LIBVIRT_URI", "GAV_STATE_DIR", "GAV_CATALOG_FILE", "GAV_STORAGE_POOL", "GAV_STORAGE_DIR",
 		"GAV_DOMAIN_PREFIX", "GAV_DOMAIN_TYPE", "GAV_OSINFO_DB", "GAV_OS_ID", "GAV_ARCH",
 		"GAV_BASE_IMAGE", "GAV_MEMORY_MB", "GAV_VCPUS", "GAV_DISK_GB",
-		"GAV_BRIDGE", "GAV_NETWORK", "GAV_IP_RANGE", "GAV_IP_CIDR", "GAV_IP_GATEWAY",
+		"GAV_BRIDGE", "GAV_NETWORK", "GAV_DHCP", "GAV_IP_RANGE", "GAV_IP_CIDR", "GAV_IP_GATEWAY",
 		"GAV_IP_DNS", "GAV_IP_EXCLUDE", "GAV_MAC_PREFIX", "GAV_NIC_MODEL", "GAV_MTU",
 		"GAV_POOL_SIZE", "GAV_POOL_MODE", "GAV_MAX_VMS", "GAV_GITEA_WEBHOOK_SECRET",
 		"GAV_RECONCILE_INTERVAL", "GAV_MAX_LIFETIME", "GAV_SHUTDOWN_GRACE",
@@ -38,6 +38,21 @@ func validEnv(t *testing.T) {
 	t.Setenv("GAV_IP_CIDR", "192.168.122.0/24")
 	t.Setenv("GAV_IP_GATEWAY", "192.168.122.1")
 	t.Setenv("GAV_BRIDGE", "br0")
+}
+
+func TestDHCPConfig(t *testing.T) {
+	validEnv(t)
+	t.Setenv("GAV_DHCP", "true")
+	t.Setenv("GAV_IP_RANGE", "")
+	t.Setenv("GAV_IP_CIDR", "")
+	t.Setenv("GAV_IP_GATEWAY", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.DHCP {
+		t.Fatal("DHCP = false")
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {

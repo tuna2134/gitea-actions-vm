@@ -46,7 +46,7 @@ cloud-init の NoCloud シードは
 > [docs/usage.md](docs/usage.md) を参照してください。
 - **ephemeral runner**（`register --ephemeral`）を使うため、1 台の VM は
   1 ジョブしか受信しません。ジョブ割り当て時にランナー資格情報は失効します。
-- **IP アドレス割り当てとブリッジを環境変数で指定**できます
+- **IP レンジ・DHCP・ブリッジ**をラベル（プロファイル）ごとに UI で指定できます
   （`GAV_BRIDGE` / `GAV_NETWORK`、`GAV_IP_CIDR` / `GAV_IP_RANGE` /
   `GAV_IP_GATEWAY` / `GAV_IP_DNS` / `GAV_IP_EXCLUDE`）。
 - ストレージはすべて libvirt 管理:
@@ -261,7 +261,8 @@ volume としてアップロードし、読み取り専用の virtio ディス�
 ## 環境変数
 
 `GAV_` 接頭辞の環境変数で設定します。
-`GAV_IP_CIDR`・`GAV_IP_RANGE`・`GAV_IP_GATEWAY` は必須です。
+静的 IP を使う場合は `GAV_IP_CIDR`・`GAV_IP_RANGE`・`GAV_IP_GATEWAY` が必須です。
+`GAV_DHCP=true` にすると IP 設定は不要になります（プロファイル単位でも指定可）。
 `GAV_BASE_IMAGE` は **カタログがまだ無いとき** の初期イメージとして必要です
 （カタログ作成後は UI/API でイメージを管理します）。
 
@@ -288,21 +289,22 @@ volume としてアップロードし、読み取り専用の virtio ディス�
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `GAV_BRIDGE` | （空） | 接続するホストブリッジ。指定時は `GAV_NETWORK` より優先 |
+| `GAV_BRIDGE` | （空） | 既定のホストブリッジ。プロファイルの `bridge` が設定されていればそちらが優先 |
 | `GAV_NETWORK` | `default` | `GAV_BRIDGE` が空のときに使う libvirt ネットワーク名 |
-| `GAV_IP_CIDR` | （必須） | VM が属する IPv4 サブネット（例 `10.20.0.0/24`） |
-| `GAV_IP_RANGE` | （必須） | 割り当てる IP の範囲（`10.20.0.100-10.20.0.199`、または CIDR） |
-| `GAV_IP_GATEWAY` | （必須） | デフォルトゲートウェイ |
-| `GAV_IP_DNS` | ゲートウェイ | DNS サーバ（カンマ区切り） |
+| `GAV_DHCP` | `false` | グローバル既定を DHCP にする。プロファイルの `dhcp` で個別に上書き可 |
+| `GAV_IP_CIDR` | 静的利用時は必須 | VM が属する IPv4 サブネット（例 `10.20.0.0/24`）。プロファイルで上書き可 |
+| `GAV_IP_RANGE` | 静的利用時は必須 | 割り当てる IP の範囲（`10.20.0.100-10.20.0.199`、または CIDR）。プロファイルで上書き可 |
+| `GAV_IP_GATEWAY` | 静的利用時は必須 | デフォルトゲートウェイ。プロファイルで上書き可 |
+| `GAV_IP_DNS` | ゲートウェイ | DNS サーバ（カンマ区切り）。プロファイルで上書き可 |
 | `GAV_IP_EXCLUDE` | （空） | 割り当て禁止 IP（カンマ区切り） |
 | `GAV_MAC_PREFIX` | `52:54:00` | MAC の先頭 3 オクテット |
 | `GAV_NIC_MODEL` | osinfo 依存 | NIC モデル（通常 `virtio`） |
 | `GAV_MTU` | 0（既定） | ゲスト NIC の MTU |
 
-IP は cloud-init の network-config v2 で **静的設定**されます。
-MAC は `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 `10.20.0.100` →
-`52:54:00:00:00:64`）で、同じ IP には常に同じ MAC が付きます。
-IPv4 のみ対応しています。
+既定では IP は cloud-init の network-config v2 で **静的設定**されます。
+`GAV_DHCP=true`、またはプロファイルの `dhcp` を有効にすると DHCP を使います。
+MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 `10.20.0.100` →
+`52:54:00:00:00:64`）、DHCP では VM 名から決定的に生成します。IPv4 のみ対応しています。
 
 ### プール制御
 
@@ -440,12 +442,22 @@ content fingerprint 付きの libvirt ボリュームとして一度だけアッ
 | 名前 | `large` | プロファイルの識別子 |
 | Gitea ラベル | `ubuntu-24.04, linux` | カンマ区切り。`ubuntu-24.04` は `ubuntu-24.04:host` に正規化（host モードのみ） |
 | イメージ | `debian12` | 使用するイメージ |
+| ブリッジ | `br0` | このラベルの VM を接続する Linux ブリッジ。空欄なら `GAV_BRIDGE`（未設定なら `GAV_NETWORK`） |
+| DHCP | off | 有効にすると IP を DHCP から取得（IP CIDR/レンジ/ゲートウェイは不要） |
+| IP CIDR | `10.20.0.0/24` | 空欄なら `GAV_IP_CIDR`。3 つの IP 設定はセットで指定 |
+| IP レンジ | `10.20.0.100-10.20.0.199` | 空欄なら `GAV_IP_RANGE` |
+| ゲートウェイ | `10.20.0.1` | 空欄なら `GAV_IP_GATEWAY` |
+| DNS | `10.20.0.53` | 空欄ならゲートウェイ / `GAV_IP_DNS` |
 | vCPU | `2` | 0 で osinfo 推奨値 |
 | メモリ | `4096` | MiB。0 で osinfo 推奨値 |
 | ディスク | `40` | GiB。0 で osinfo 推奨値 |
 | プールサイズ | `2` | pool モードでは維持台数、on-demand モードでは同時実行の上限（0 は無制限） |
 
 コントローラはプロファイルごとに独立したプールを持ち、`poolSize` 台を維持します。
+`ブリッジ` と IP 設定はプロファイルごとに独立して指定できます。IP の 3 項目
+（CIDR / レンジ / ゲートウェイ）をすべて空欄にするとグローバル設定を使い、
+すべて指定するとそのサブネットから払い出します。`DHCP` を有効にしたプロファイルは
+IP を静的に払い出しません。
 ラベルを分ければ「小型ラベルは 1 vCPU / 1 GiB」「大型ラベルは 4 vCPU / 8 GiB」の
 ように、同じ Gitea インスタンスで複数のランナークラスを運用できます。
 
@@ -473,6 +485,12 @@ content fingerprint 付きの libvirt ボリュームとして一度だけアッ
       "name": "large",
       "labels": ["debian-large:host"],
       "imageId": "debian12",
+      "bridge": "br0",
+      "dhcp": false,
+      "ipCidr": "10.20.0.0/24",
+      "ipRange": "10.20.0.100-10.20.0.199",
+      "ipGateway": "10.20.0.1",
+      "ipDns": ["10.20.0.53"],
       "vcpus": 2,
       "memoryMb": 1536,
       "diskGb": 12,
@@ -522,7 +540,7 @@ UI では以下を操作できます。
 - プール設定（ネットワーク / IP レンジ / Gitea / カタログ）の確認
 - **イメージの追加・編集・削除**（qcow2 のパス、OS ID、OS ごとの追加パッケージ）
 - **ラベル設定（プロファイル）の追加・編集・削除**
-  （ラベル、イメージ、vCPU、メモリ、ディスク、プールサイズ）
+  （ラベル、イメージ、ブリッジ、DHCP / IP レンジ、vCPU、メモリ、ディスク、プールサイズ）
 - プロファイルを選んで「VM を作成」、VM の「削除」
 - 管理下 VM の一覧（プロファイル・**ジョブ ID / リポジトリ**・ラベル・
   リソース・状態・IP・経過時間）を 5 秒ごとに自動更新

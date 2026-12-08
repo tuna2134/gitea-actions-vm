@@ -5,6 +5,7 @@ import {
   Badge,
   Box,
   Button,
+  Checkbox,
   Code,
   Container,
   Dialog,
@@ -40,6 +41,12 @@ type Profile = {
   name: string;
   labels: string[];
   imageId: string;
+  bridge: string;
+  dhcp: boolean;
+  ipCidr: string;
+  ipRange: string;
+  ipGateway: string;
+  ipDns: string[];
   vcpus: number;
   memoryMb: number;
   diskGb: number;
@@ -64,6 +71,7 @@ type Overview = {
   queue: QueueEntry[];
   mode: string;
   maxVms: number;
+  dhcp: boolean;
   webhookConfigured: boolean;
   catalogFile: string;
   images: Image[];
@@ -92,6 +100,9 @@ type VmInstance = {
   prefixLen: number;
   gateway: string;
   osId: string;
+  bridge: string;
+  network: string;
+  dhcp: boolean;
   jobId: number;
   runId: number;
   repo: string;
@@ -122,6 +133,12 @@ type ProfileDraft = {
   name: string;
   labels: string;
   imageId: string;
+  bridge: string;
+  dhcp: boolean;
+  ipCidr: string;
+  ipRange: string;
+  ipGateway: string;
+  ipDns: string;
   vcpus: string;
   memoryMb: string;
   diskGb: string;
@@ -147,6 +164,12 @@ const emptyProfileDraft = (): ProfileDraft => ({
   name: '',
   labels: '',
   imageId: '',
+  bridge: '',
+  dhcp: false,
+  ipCidr: '',
+  ipRange: '',
+  ipGateway: '',
+  ipDns: '',
   vcpus: '0',
   memoryMb: '0',
   diskGb: '0',
@@ -534,6 +557,12 @@ export default function Page() {
       name: profile.name,
       labels: (profile.labels ?? []).join(', '),
       imageId: profile.imageId,
+      bridge: profile.bridge ?? '',
+      dhcp: profile.dhcp ?? false,
+      ipCidr: profile.ipCidr ?? '',
+      ipRange: profile.ipRange ?? '',
+      ipGateway: profile.ipGateway ?? '',
+      ipDns: (profile.ipDns ?? []).join(', '),
       vcpus: String(profile.vcpus ?? 0),
       memoryMb: String(profile.memoryMb ?? 0),
       diskGb: String(profile.diskGb ?? 0),
@@ -566,6 +595,17 @@ export default function Page() {
             name,
             labels,
             imageId,
+            bridge: profileDraft.bridge.trim(),
+            dhcp: profileDraft.dhcp,
+            ipCidr: profileDraft.dhcp ? '' : profileDraft.ipCidr.trim(),
+            ipRange: profileDraft.dhcp ? '' : profileDraft.ipRange.trim(),
+            ipGateway: profileDraft.dhcp ? '' : profileDraft.ipGateway.trim(),
+            ipDns: profileDraft.dhcp
+              ? []
+              : profileDraft.ipDns
+                  .split(',')
+                  .map((value) => value.trim())
+                  .filter(Boolean),
             vcpus: number(profileDraft.vcpus),
             memoryMb: number(profileDraft.memoryMb),
             diskGb: number(profileDraft.diskGb),
@@ -739,6 +779,11 @@ export default function Page() {
                     </InfoRow>
                     <InfoRow label="DNS">
                       <Mono>{dns.length ? dns.join(', ') : '—'}</Mono>
+                    </InfoRow>
+                    <InfoRow label="IP モード">
+                      <Badge colorPalette={overview.dhcp ? 'blue' : 'green'} variant="subtle">
+                        {overview.dhcp ? 'DHCP' : '静的'}
+                      </Badge>
                     </InfoRow>
                     <InfoRow label="MAC プレフィックス">
                       <Mono>{overview.ip.macPrefix}</Mono>
@@ -944,7 +989,16 @@ export default function Page() {
                             </Badge>
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
-                            <Mono>{inst.ip}</Mono>
+                            <Mono>{inst.dhcp ? 'DHCP' : inst.ip}</Mono>
+                            {inst.bridge ? (
+                              <Text fontSize="xs" color={faint}>
+                                bridge {inst.bridge}
+                              </Text>
+                            ) : inst.network ? (
+                              <Text fontSize="xs" color={faint}>
+                                network {inst.network}
+                              </Text>
+                            ) : null}
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
                             <Labels labels={inst.labels ?? []} />
@@ -1117,7 +1171,7 @@ export default function Page() {
                   <Box>
                     <Heading size="md">ラベル設定（プロファイル）</Heading>
                     <Text fontSize="sm" color={muted} mt={1}>
-                      Gitea の runs-on ラベルごとに、イメージと vCPU・メモリ・ディスク・プールサイズを設定します。
+                      Gitea の runs-on ラベルごとに、イメージ・ブリッジ・IP/DHCP・vCPU・メモリ・ディスク・プールサイズを設定します。
                     </Text>
                   </Box>
                   <Button size="sm" colorPalette="purple" onClick={openAddProfile} disabled={!images.length}>
@@ -1131,6 +1185,8 @@ export default function Page() {
                         <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">名前</Table.ColumnHeader>
                         <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ラベル</Table.ColumnHeader>
                         <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">イメージ</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ブリッジ</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">IP</Table.ColumnHeader>
                         <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">リソース</Table.ColumnHeader>
                         <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" textAlign="end">プール</Table.ColumnHeader>
                         <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" />
@@ -1147,6 +1203,37 @@ export default function Page() {
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
                             <Mono>{profile.imageId}</Mono>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Mono>
+                              {profile.bridge ||
+                                (overview.network.mode === 'bridge'
+                                  ? overview.network.bridge
+                                  : overview.network.network)}
+                            </Mono>
+                            {profile.bridge ? null : (
+                              <Text fontSize="xs" color={faint}>
+                                既定
+                              </Text>
+                            )}
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            {profile.dhcp ? (
+                              <Badge colorPalette="blue" variant="subtle">
+                                DHCP
+                              </Badge>
+                            ) : profile.ipCidr ? (
+                              <>
+                                <Mono>{profile.ipCidr}</Mono>
+                                <Text fontSize="xs" color={faint}>
+                                  {profile.ipRange} / gw {profile.ipGateway}
+                                </Text>
+                              </>
+                            ) : (
+                              <Text fontSize="xs" color={faint}>
+                                {overview.dhcp ? 'DHCP（グローバル）' : 'グローバル'}
+                              </Text>
+                            )}
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
                             <ResourceSummary
@@ -1352,7 +1439,15 @@ export default function Page() {
       <Dialog.Root open={profileOpen} onOpenChange={(details) => setProfileOpen(details.open)} size="xl">
         <Dialog.Backdrop bg="rgba(0,0,0,0.7)" />
         <Dialog.Positioner>
-          <Dialog.Content bg="#1a202c" color="#f7fafc" borderWidth="1px" borderColor="rgba(255,255,255,0.12)" borderRadius="xl">
+          <Dialog.Content
+            bg="#1a202c"
+            color="#f7fafc"
+            borderWidth="1px"
+            borderColor="rgba(255,255,255,0.12)"
+            borderRadius="xl"
+            maxH="90vh"
+            overflowY="auto"
+          >
             <Dialog.Header>
               <Dialog.Title fontSize="lg">
                 {editingProfile ? `ラベル設定 ${editingProfile} を編集` : 'ラベル設定を追加'}
@@ -1389,6 +1484,94 @@ export default function Page() {
                     </NativeSelect.Field>
                     <NativeSelect.Indicator />
                   </NativeSelect.Root>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>ブリッジ</FieldLabel>
+                  <Input
+                    id="profile-bridge"
+                    placeholder="br0"
+                    value={profileDraft.bridge}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, bridge: event.target.value })}
+                    {...inputInline}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    このラベルの VM を接続する Linux ブリッジ。空欄なら `GAV_BRIDGE`（未設定なら
+                    `GAV_NETWORK` の libvirt ネットワーク）を使います。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <Checkbox.Root
+                    checked={profileDraft.dhcp}
+                    onCheckedChange={(details) =>
+                      setProfileDraft({ ...profileDraft, dhcp: details.checked === true })
+                    }
+                  >
+                    <Checkbox.HiddenInput />
+                    <Checkbox.Control>
+                      <Checkbox.Indicator />
+                    </Checkbox.Control>
+                    <Checkbox.Label color="#f7fafc">DHCP を使う（IP はネットワークから取得）</Checkbox.Label>
+                  </Checkbox.Root>
+                  <Field.HelperText color={faint} fontSize="xs">
+                    IP アドレスは DHCP サーバから取得します。空欄の IP 設定はグローバル値
+                    （`GAV_IP_*` / `GAV_DHCP`）を使います。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>IP CIDR</FieldLabel>
+                  <Input
+                    id="profile-ip-cidr"
+                    placeholder="10.20.0.0/24"
+                    value={profileDraft.ipCidr}
+                    disabled={profileDraft.dhcp}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, ipCidr: event.target.value })}
+                    {...inputInline}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    空欄なら GAV_IP_CIDR
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>IP レンジ</FieldLabel>
+                  <Input
+                    id="profile-ip-range"
+                    placeholder="10.20.0.100-10.20.0.199"
+                    value={profileDraft.ipRange}
+                    disabled={profileDraft.dhcp}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, ipRange: event.target.value })}
+                    {...inputInline}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    空欄なら GAV_IP_RANGE
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>ゲートウェイ</FieldLabel>
+                  <Input
+                    id="profile-ip-gateway"
+                    placeholder="10.20.0.1"
+                    value={profileDraft.ipGateway}
+                    disabled={profileDraft.dhcp}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, ipGateway: event.target.value })}
+                    {...inputInline}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    空欄なら GAV_IP_GATEWAY
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>DNS</FieldLabel>
+                  <Input
+                    id="profile-ip-dns"
+                    placeholder="10.20.0.53"
+                    value={profileDraft.ipDns}
+                    disabled={profileDraft.dhcp}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, ipDns: event.target.value })}
+                    {...inputInline}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    カンマ区切り。空欄ならゲートウェイ / GAV_IP_DNS
+                  </Field.HelperText>
                 </Field.Root>
                 <Field.Root required gridColumn={{ md: 'span 2' }}>
                   <FieldLabel>Gitea ラベル</FieldLabel>

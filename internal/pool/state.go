@@ -30,6 +30,9 @@ type Instance struct {
 	Repo       string    `json:"repo,omitempty"`
 	ImageID    string    `json:"image_id,omitempty"`
 	Profile    string    `json:"profile,omitempty"`
+	Bridge     string    `json:"bridge,omitempty"`
+	Network    string    `json:"network,omitempty"`
+	DHCP       bool      `json:"dhcp,omitempty"`
 	Labels     []string  `json:"labels,omitempty"`
 	VCPUs      int       `json:"vcpus,omitempty"`
 	MemoryMB   uint64    `json:"memory_mb,omitempty"`

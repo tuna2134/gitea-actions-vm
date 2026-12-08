@@ -83,6 +83,9 @@ type Config struct {
 	IPRange   string
 	IPCIDR    string
 	IPGateway string
+	// DHCP makes cloud-init use DHCP instead of the static range.  Profiles
+	// can override this individually.
+	DHCP      bool
 	IPDNS     []string
 	IPExclude []string
 	MACPrefix string
@@ -157,6 +160,7 @@ func Load() (*Config, error) {
 		BaseImage:          os.Getenv("GAV_BASE_IMAGE"),
 		Bridge:             strings.TrimSpace(os.Getenv("GAV_BRIDGE")),
 		Network:            envString("GAV_NETWORK", DefaultNetwork),
+		DHCP:               envBool(fail, "GAV_DHCP", false),
 		IPRange:            strings.TrimSpace(os.Getenv("GAV_IP_RANGE")),
 		IPCIDR:             strings.TrimSpace(os.Getenv("GAV_IP_CIDR")),
 		IPGateway:          strings.TrimSpace(os.Getenv("GAV_IP_GATEWAY")),
@@ -340,19 +344,18 @@ func (c *Config) validate() error {
 		bad("GAV_MAX_VMS must be zero (unlimited) or positive")
 	}
 
-	// Static IP allocation is mandatory: runner VMs must be reachable from
-	// the host (and the job) at a predictable address.
-	if c.IPRange == "" {
-		bad("GAV_IP_RANGE is required (for example 192.168.122.100-192.168.122.199)")
+	hasIP := c.IPRange != "" || c.IPCIDR != "" || c.IPGateway != ""
+	allIP := c.IPRange != "" && c.IPCIDR != "" && c.IPGateway != ""
+	if hasIP && !allIP {
+		bad("GAV_IP_RANGE, GAV_IP_CIDR and GAV_IP_GATEWAY must be set together")
 	}
-	if c.IPCIDR == "" {
-		bad("GAV_IP_CIDR is required (for example 192.168.122.0/24)")
+	if !c.DHCP && !allIP {
+		bad("GAV_IP_RANGE, GAV_IP_CIDR and GAV_IP_GATEWAY are required unless GAV_DHCP=true")
 	}
-	if c.IPGateway == "" {
-		bad("GAV_IP_GATEWAY is required")
-	}
-	if _, err := ipam.NewAllocator(c.IPRange, c.IPCIDR, c.IPGateway, c.MACPrefix, c.IPExclude); err != nil {
-		bad("IP configuration: %v", err)
+	if allIP {
+		if _, err := ipam.NewAllocator(c.IPRange, c.IPCIDR, c.IPGateway, c.MACPrefix, c.IPExclude); err != nil {
+			bad("IP configuration: %v", err)
+		}
 	}
 
 	if c.Bridge == "" && c.Network == "" {
@@ -413,9 +416,8 @@ func (c *Config) JobEnabled() bool {
 	return c.JobScriptContent != ""
 }
 
-// StaticIPEnabled always returns true: gitea-actions-vm assigns IPv4
-// addresses from GAV_IP_RANGE via cloud-init instead of relying on DHCP.
-func (c *Config) StaticIPEnabled() bool { return true }
+// StaticIPEnabled reports whether the global default uses static addressing.
+func (c *Config) StaticIPEnabled() bool { return !c.DHCP }
 
 // DNS returns the resolvers configured for the guest.  When none are set the
 // gateway is used, which is what a libvirt NAT network and most bridges with

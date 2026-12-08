@@ -66,8 +66,10 @@ func cmdDoctor(args []string) error {
 		add("osinfo database", true, fmt.Sprintf("%s (%s)", dbPath, cfg.OSID))
 	}
 
-	// IP pool.
-	if alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude); err != nil {
+	// IP pool (the global default; profiles may override it).
+	if cfg.DHCP && cfg.IPRange == "" && cfg.IPCIDR == "" && cfg.IPGateway == "" {
+		add("ip pool", true, "DHCP (addresses assigned by the network)")
+	} else if alloc, err := ipam.NewAllocator(cfg.IPRange, cfg.IPCIDR, cfg.IPGateway, cfg.MACPrefix, cfg.IPExclude); err != nil {
 		add("ip pool", false, err.Error())
 	} else {
 		detail := fmt.Sprintf("%s, %d usable, gateway %s, dns %s",
@@ -105,6 +107,22 @@ func cmdDoctor(args []string) error {
 			add("image "+image.ID, true, fmt.Sprintf("%s (%s, virtual %s)", image.Path, info.Format, humanBytes(info.VirtualSize)))
 		}
 	}
+	for _, profile := range catalogSnapshot.Profiles {
+		if err := manager.ValidateProfile(profile); err != nil {
+			add("profile network "+profile.Name, false, err.Error())
+			continue
+		}
+		net, err := pool.ResolveNetwork(cfg, profile)
+		if err != nil {
+			add("profile network "+profile.Name, false, err.Error())
+			continue
+		}
+		if net.DHCP {
+			add("profile network "+profile.Name, true, net.Connection()+" (DHCP)")
+		} else {
+			add("profile network "+profile.Name, true, fmt.Sprintf("%s (%s, gateway %s)", net.Connection(), net.Range, net.Gateway))
+		}
+	}
 
 	if err := manager.Prepare(); err != nil {
 		add("libvirt", true, cfg.LibvirtURI)
@@ -114,16 +132,28 @@ func cmdDoctor(args []string) error {
 		add("storage pool", true, fmt.Sprintf("%s at %s", cfg.StoragePool, cfg.StorageDir))
 	}
 
-	// Network attachment point.
-	if cfg.Bridge != "" {
-		link := filepath.Join("/sys/class/net", cfg.Bridge)
-		if _, err := os.Stat(link); err != nil {
-			add("bridge", false, fmt.Sprintf("host bridge %s does not exist", cfg.Bridge))
-		} else if _, err := os.Stat(filepath.Join(link, "bridge")); err != nil {
-			warn("bridge", fmt.Sprintf("%s exists but does not look like a Linux bridge", cfg.Bridge))
-		} else {
-			add("bridge", true, cfg.Bridge)
+	// Network attachment points: the global default plus per-profile bridges.
+	checkedBridges := map[string]bool{}
+	checkBridge := func(name, owner string) {
+		if name == "" || checkedBridges[name] {
+			return
 		}
+		checkedBridges[name] = true
+		label := "bridge"
+		if owner != "" {
+			label = "bridge " + owner
+		}
+		link := filepath.Join("/sys/class/net", name)
+		if _, err := os.Stat(link); err != nil {
+			add(label, false, fmt.Sprintf("host bridge %s does not exist", name))
+		} else if _, err := os.Stat(filepath.Join(link, "bridge")); err != nil {
+			warn(label, fmt.Sprintf("%s exists but does not look like a Linux bridge", name))
+		} else {
+			add(label, true, name)
+		}
+	}
+	if cfg.Bridge != "" {
+		checkBridge(cfg.Bridge, "")
 	} else {
 		exists, err := manager.NetworkExists(cfg.Network)
 		if err != nil {
@@ -133,6 +163,9 @@ func cmdDoctor(args []string) error {
 		} else {
 			add("libvirt network", true, cfg.Network)
 		}
+	}
+	for _, profile := range catalogSnapshot.Profiles {
+		checkBridge(profile.Bridge, profile.Name)
 	}
 
 	printChecks(results)

@@ -42,6 +42,7 @@ type Fleet interface {
 	Reconcile(ctx context.Context) error
 	RequestJob(ctx context.Context, request pool.JobRequest) error
 	CompleteJob(ctx context.Context, jobID int64) error
+	ValidateProfile(profile catalog.Profile) error
 	PendingJobs() []pool.JobRequest
 	Instances() []pool.Instance
 	InstanceState(name string) (vm.State, error)
@@ -348,17 +349,8 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	// Reject a profile set that cannot fit in the configured IP range before
-	// writing it, so the UI gets a useful error instead of a reconcile loop.
-	total := profile.PoolSize
-	for _, existing := range s.catalog.Profiles() {
-		if existing.Name == profile.Name {
-			continue
-		}
-		total += existing.PoolSize
-	}
-	if alloc := s.fleet.Allocator(); alloc != nil && total > alloc.Usable() {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("total pool size %d exceeds the %d usable IP addresses", total, alloc.Usable()))
+	if err := s.fleet.ValidateProfile(profile); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := s.catalog.UpsertProfile(profile); err != nil {
@@ -548,6 +540,7 @@ type overview struct {
 	Queue             []queueEntry      `json:"queue"`
 	Mode              string            `json:"mode"`
 	MaxVMs            int               `json:"maxVms"`
+	DHCP              bool              `json:"dhcp"`
 	WebhookConfigured bool              `json:"webhookConfigured"`
 	Images            []catalog.Image   `json:"images"`
 	Profiles          []catalog.Profile `json:"profiles"`
@@ -618,6 +611,9 @@ type instanceView struct {
 	Repo        string    `json:"repo,omitempty"`
 	ImageID     string    `json:"imageId"`
 	Profile     string    `json:"profile"`
+	Bridge      string    `json:"bridge,omitempty"`
+	Network     string    `json:"network,omitempty"`
+	DHCP        bool      `json:"dhcp,omitempty"`
 	Labels      []string  `json:"labels"`
 	VCPUs       int       `json:"vcpus"`
 	MemoryMB    uint64    `json:"memoryMb"`
@@ -660,6 +656,7 @@ func (s *Server) overview() overview {
 		Queue:             s.queue(),
 		Mode:              cat.Mode,
 		MaxVMs:            cat.MaxVMs,
+		DHCP:              c.DHCP,
 		WebhookConfigured: s.webhookSecret != "",
 		Images:            images,
 		Profiles:          profiles,
@@ -781,6 +778,9 @@ func (s *Server) toInstance(inst pool.Instance) instanceView {
 		Repo:        inst.Repo,
 		ImageID:     inst.ImageID,
 		Profile:     inst.Profile,
+		Bridge:      inst.Bridge,
+		Network:     inst.Network,
+		DHCP:        inst.DHCP,
 		Labels:      append([]string{}, inst.Labels...),
 		VCPUs:       inst.VCPUs,
 		MemoryMB:    inst.MemoryMB,
