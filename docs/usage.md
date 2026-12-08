@@ -21,7 +21,7 @@ Gitea Actions のジョブを **1 ジョブ = 1 台の使い捨て VM** で実�
 | osinfo | osinfo-db（`apt install osinfo-db` など） |
 | イメージ | qcow2 の cloud image（Ubuntu / Debian など） |
 | Gitea | 1.21 以上、Actions 有効、runner 登録トークン |
-| ビルド | Go 1.22 以上、Node.js 18 以上（UI ビルド時のみ） |
+| ビルド | Go 1.26 以上、Node.js 20.9 以上（UI ビルド時のみ） |
 
 ```console
 $ sudo apt install libvirt-daemon-system qemu-kvm osinfo-db

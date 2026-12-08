@@ -2,55 +2,27 @@
 
 import {
   Alert,
-  AlertDescription,
-  AlertIcon,
-  AlertTitle,
   Badge,
   Box,
   Button,
-  Card,
-  CardBody,
-  CardHeader,
   Code,
   Container,
+  Dialog,
+  Field,
   Flex,
-  FormControl,
-  FormHelperText,
-  FormLabel,
   Heading,
   HStack,
   Input,
-  Modal,
-  ModalBody,
-  ModalCloseButton,
-  ModalContent,
-  ModalFooter,
-  ModalHeader,
-  ModalOverlay,
-  Select,
+  NativeSelect,
   SimpleGrid,
   Spinner,
   Stat,
-  StatHelpText,
-  StatLabel,
-  StatNumber,
-  Tab,
-  TabList,
-  TabPanel,
-  TabPanels,
   Table,
-  TableContainer,
   Tabs,
-  Tbody,
-  Td,
   Text,
-  Th,
-  Thead,
-  Tr,
-  useDisclosure,
-  useToast,
 } from '@chakra-ui/react';
 import { useCallback, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE ?? '').replace(/\/$/, '');
 const TOKEN_KEY = 'gav.apiToken';
@@ -72,6 +44,15 @@ type Profile = {
   memoryMb: number;
   diskGb: number;
   poolSize: number;
+};
+
+type QueueEntry = {
+  position: number;
+  jobId: number;
+  runId?: number;
+  repo?: string;
+  labels: string[];
+  waitingSeconds: number;
 };
 
 type Overview = {
@@ -101,15 +82,6 @@ type Overview = {
   };
   storage: { pool: string; dir: string };
   controller: { reconcileInterval: string; maxLifetime: string; shutdownGrace: string };
-};
-
-type QueueEntry = {
-  position: number;
-  jobId: number;
-  runId?: number;
-  repo?: string;
-  labels: string[];
-  waitingSeconds: number;
 };
 
 type VmInstance = {
@@ -156,6 +128,12 @@ type ProfileDraft = {
   poolSize: string;
 };
 
+type Notice = {
+  title: string;
+  description?: string;
+  type: 'success' | 'error' | 'warning';
+};
+
 const emptyImageDraft = (): ImageDraft => ({
   id: '',
   name: '',
@@ -164,6 +142,7 @@ const emptyImageDraft = (): ImageDraft => ({
   arch: 'x86_64',
   packages: '',
 });
+
 const emptyProfileDraft = (): ProfileDraft => ({
   name: '',
   labels: '',
@@ -173,6 +152,16 @@ const emptyProfileDraft = (): ProfileDraft => ({
   diskGb: '0',
   poolSize: '1',
 });
+
+const panel = {
+  bg: 'rgba(255,255,255,0.04)',
+  borderWidth: '1px',
+  borderColor: 'rgba(255,255,255,0.1)',
+  borderRadius: 'xl',
+} as const;
+
+const muted = 'rgba(255,255,255,0.58)';
+const faint = 'rgba(255,255,255,0.38)';
 
 class ApiError extends Error {
   status: number;
@@ -221,7 +210,7 @@ function formatUptime(seconds: number): string {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
-function stateScheme(state: string): string {
+function statePalette(state: string): string {
   switch (state) {
     case 'running':
       return 'green';
@@ -237,51 +226,64 @@ function stateScheme(state: string): string {
   }
 }
 
-function StatCard({ label, value, help }: { label: string; value: React.ReactNode; help?: string }) {
+function StatCard({ label, value, help }: { label: string; value: ReactNode; help?: string }) {
   return (
-    <Card bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-      <CardBody>
-        <Stat>
-          <StatLabel color="whiteAlpha.500" fontSize="xs" textTransform="uppercase" letterSpacing="wide">
-            {label}
-          </StatLabel>
-          <StatNumber fontSize="2xl" mt={1}>
-            {value}
-          </StatNumber>
-          {help ? <StatHelpText mb={0}>{help}</StatHelpText> : null}
-        </Stat>
-      </CardBody>
-    </Card>
-  );
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <Box>
-      <Text fontSize="xs" color="whiteAlpha.500" textTransform="uppercase" letterSpacing="wide">
-        {label}
-      </Text>
-      <Box mt={1} fontSize="sm" color="whiteAlpha.900">
-        {children}
-      </Box>
+    <Box {...panel} p={5}>
+      <Stat.Root>
+        <Stat.Label color={faint} fontSize="xs" textTransform="uppercase" letterSpacing="wide">
+          {label}
+        </Stat.Label>
+        <Stat.ValueText color="#f7fafc" fontSize="2xl" fontWeight="bold" mt={1}>
+          {value}
+        </Stat.ValueText>
+        {help ? (
+          <Stat.HelpText color={muted} fontSize="xs" mb={0}>
+            {help}
+          </Stat.HelpText>
+        ) : null}
+      </Stat.Root>
     </Box>
   );
 }
 
-function Mono({ children }: { children: React.ReactNode }) {
+function Panel({ children }: { children: ReactNode }) {
   return (
-    <Code bg="whiteAlpha.200" color="whiteAlpha.900" px={1.5} py={0.5} borderRadius="md" fontSize="xs" wordBreak="break-all">
+    <Box {...panel} p={{ base: 4, md: 5 }}>
+      {children}
+    </Box>
+  );
+}
+
+function FieldLabel({ children }: { children: ReactNode }) {
+  return (
+    <Field.Label color={muted} fontSize="sm" fontWeight="medium">
+      {children}
+    </Field.Label>
+  );
+}
+
+function Mono({ children }: { children: ReactNode }) {
+  return (
+    <Code
+      bg="rgba(255,255,255,0.12)"
+      color="#f7fafc"
+      px={1.5}
+      py={0.5}
+      borderRadius="md"
+      fontSize="xs"
+      wordBreak="break-all"
+    >
       {children}
     </Code>
   );
 }
 
 function Labels({ labels }: { labels: string[] }) {
-  if (!labels.length) return <Text color="whiteAlpha.500">—</Text>;
+  if (!labels.length) return <Text color={faint}>—</Text>;
   return (
-    <HStack spacing={1} wrap="wrap">
+    <HStack gap={1} wrap="wrap">
       {labels.map((label) => (
-        <Badge key={label} colorScheme="purple" variant="subtle">
+        <Badge key={label} colorPalette="purple" variant="subtle">
           {label}
         </Badge>
       ))}
@@ -297,12 +299,20 @@ function ResourceSummary({ vcpus, memoryMb, diskGb }: { vcpus: number; memoryMb:
   return <Text fontSize="sm">{parts.length ? parts.join(' / ') : 'イメージ既定'}</Text>;
 }
 
-export default function Page() {
-  const toast = useToast();
-  const tokenModal = useDisclosure();
-  const imageModal = useDisclosure();
-  const profileModal = useDisclosure();
+function InfoRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Box>
+      <Text fontSize="xs" color={faint} textTransform="uppercase" letterSpacing="wide">
+        {label}
+      </Text>
+      <Box mt={1} fontSize="sm" color="#f7fafc">
+        {children}
+      </Box>
+    </Box>
+  );
+}
 
+export default function Page() {
   const [token, setToken] = useState('');
   const [tokenDraft, setTokenDraft] = useState('');
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -314,6 +324,11 @@ export default function Page() {
   const [selectedProfile, setSelectedProfile] = useState('');
   const [settingsDraft, setSettingsDraft] = useState({ mode: 'on-demand', maxVms: '10' });
   const [webhookURL, setWebhookURL] = useState('');
+  const [notice, setNotice] = useState<Notice | null>(null);
+
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [imageOpen, setImageOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
 
   const [imageDraft, setImageDraft] = useState<ImageDraft>(emptyImageDraft);
   const [editingImage, setEditingImage] = useState<string | null>(null);
@@ -328,6 +343,20 @@ export default function Page() {
     }
   }, []);
 
+  useEffect(() => {
+    setWebhookURL(`${window.location.origin}/api/v1/gitea/webhook`);
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), notice.type === 'error' ? 8000 : 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const notify = (title: string, type: Notice['type'] = 'success', description?: string) => {
+    setNotice({ title, type, description });
+  };
+
   const refresh = useCallback(async () => {
     try {
       const [nextOverview, nextInstances] = await Promise.all([
@@ -339,28 +368,18 @@ export default function Page() {
       setError(null);
       setUpdatedAt(new Date());
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) tokenModal.onOpen();
+      if (err instanceof ApiError && err.status === 401) setTokenOpen(true);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [token, tokenModal.onOpen]);
+  }, [token]);
 
   useEffect(() => {
     void refresh();
     const id = window.setInterval(() => void refresh(), 5000);
     return () => window.clearInterval(id);
   }, [refresh]);
-
-  useEffect(() => {
-    setWebhookURL(`${window.location.origin}/api/v1/gitea/webhook`);
-  }, []);
-
-  useEffect(() => {
-    if (overview) {
-      setSettingsDraft({ mode: overview.mode, maxVms: String(overview.maxVms) });
-    }
-  }, [overview?.mode, overview?.maxVms]);
 
   const profiles = overview?.profiles ?? [];
   const images = overview?.images ?? [];
@@ -375,19 +394,25 @@ export default function Page() {
     }
   }, [profiles, selectedProfile]);
 
+  useEffect(() => {
+    if (overview) {
+      setSettingsDraft({ mode: overview.mode, maxVms: String(overview.maxVms) });
+    }
+  }, [overview?.mode, overview?.maxVms]);
+
   const saveToken = () => {
     const value = tokenDraft.trim();
     if (value) window.localStorage.setItem(TOKEN_KEY, value);
     else window.localStorage.removeItem(TOKEN_KEY);
     setToken(value);
-    tokenModal.onClose();
-    toast({ title: value ? 'API トークンを保存しました' : 'API トークンをクリアしました', status: 'success', duration: 2500 });
+    setTokenOpen(false);
+    notify(value ? 'API トークンを保存しました' : 'API トークンをクリアしました');
   };
 
   const saveSettings = () => {
     const maxVms = Number.parseInt(settingsDraft.maxVms, 10);
     if (!Number.isFinite(maxVms) || maxVms < 0) {
-      toast({ title: '最大 VM 数は 0 以上の整数で指定してください', status: 'warning', duration: 3000 });
+      notify('最大 VM 数は 0 以上の整数で指定してください', 'warning');
       return;
     }
     void runAction(
@@ -406,17 +431,10 @@ export default function Page() {
     try {
       await action();
       onSuccess?.();
-      toast({ title, status: 'success', duration: 3000, isClosable: true, position: 'bottom-right' });
+      notify(title);
       await refresh();
     } catch (err) {
-      toast({
-        title: '操作に失敗しました',
-        description: err instanceof Error ? err.message : String(err),
-        status: 'error',
-        duration: 8000,
-        isClosable: true,
-        position: 'bottom-right',
-      });
+      notify('操作に失敗しました', 'error', err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
     }
@@ -446,7 +464,7 @@ export default function Page() {
   const openAddImage = () => {
     setEditingImage(null);
     setImageDraft(emptyImageDraft());
-    imageModal.onOpen();
+    setImageOpen(true);
   };
 
   const openEditImage = (image: Image) => {
@@ -459,7 +477,7 @@ export default function Page() {
       arch: image.arch || 'x86_64',
       packages: (image.packages ?? []).join(', '),
     });
-    imageModal.onOpen();
+    setImageOpen(true);
   };
 
   const saveImage = () => {
@@ -467,7 +485,7 @@ export default function Page() {
     const path = imageDraft.path.trim();
     const osId = imageDraft.osId.trim();
     if (!id || !path || !osId) {
-      toast({ title: 'ID・パス・OS ID は必須です', status: 'warning', duration: 3000 });
+      notify('ID・パス・OS ID は必須です', 'warning');
       return;
     }
     const packages = imageDraft.packages
@@ -489,7 +507,7 @@ export default function Page() {
           }),
         }),
       editingImage ? 'イメージを更新しました' : 'イメージを追加しました',
-      imageModal.onClose,
+      () => setImageOpen(false),
     );
   };
 
@@ -507,7 +525,7 @@ export default function Page() {
     draft.imageId = images[0]?.id ?? '';
     setEditingProfile(null);
     setProfileDraft(draft);
-    profileModal.onOpen();
+    setProfileOpen(true);
   };
 
   const openEditProfile = (profile: Profile) => {
@@ -521,14 +539,14 @@ export default function Page() {
       diskGb: String(profile.diskGb ?? 0),
       poolSize: String(profile.poolSize ?? 0),
     });
-    profileModal.onOpen();
+    setProfileOpen(true);
   };
 
   const saveProfile = () => {
     const name = profileDraft.name.trim();
     const imageId = profileDraft.imageId;
     if (!name || !imageId) {
-      toast({ title: '名前とイメージは必須です', status: 'warning', duration: 3000 });
+      notify('名前とイメージは必須です', 'warning');
       return;
     }
     const labels = profileDraft.labels
@@ -555,7 +573,7 @@ export default function Page() {
           }),
         }),
       editingProfile ? 'ラベル設定を更新しました' : 'ラベル設定を追加しました',
-      profileModal.onClose,
+      () => setProfileOpen(false),
     );
   };
 
@@ -577,9 +595,25 @@ export default function Page() {
   const stopped = instances.length - running;
   const dns = overview?.ip.dns ?? [];
 
+  const inputStyle = {
+    bg: 'rgba(255,255,255,0.06)',
+    borderColor: 'rgba(255,255,255,0.16)',
+    color: '#f7fafc',
+    _placeholder: { color: 'rgba(255,255,255,0.35)' },
+  } as const;
+
+  const inputInline = {
+    backgroundColor: 'rgba(0,0,0,0.28)',
+    color: '#f7fafc',
+  } as const;
+
   return (
-    <Box minH="100vh" bg="gray.900" color="whiteAlpha.900">
-      <Box bgGradient="linear(to-r, purple.900, blue.900)" borderBottomWidth="1px" borderColor="whiteAlpha.200">
+    <Box minH="100vh" bg="#171923" color="#f7fafc">
+      <Box
+        borderBottomWidth="1px"
+        borderColor="rgba(255,255,255,0.12)"
+        style={{ background: 'linear-gradient(90deg, #322659 0%, #1a365d 100%)' }}
+      >
         <Container maxW="7xl" py={{ base: 6, md: 8 }}>
           <Flex
             justify="space-between"
@@ -591,15 +625,21 @@ export default function Page() {
               <Heading size="lg" letterSpacing="tight">
                 gitea-actions-vm
               </Heading>
-              <Text color="whiteAlpha.700" mt={1}>
+              <Text color="rgba(255,255,255,0.7)" mt={1}>
                 イメージとラベル別リソースを管理する Gitea Actions ランナー VM コンソール
               </Text>
             </Box>
-            <HStack spacing={2}>
-              <Button size="sm" variant="outline" colorScheme="whiteAlpha" onClick={() => void refresh()}>
+            <HStack gap={2}>
+              <Button
+                size="sm"
+                variant="outline"
+                color="rgba(255,255,255,0.9)"
+                borderColor="rgba(255,255,255,0.25)"
+                onClick={() => void refresh()}
+              >
                 更新
               </Button>
-              <Button size="sm" variant="ghost" colorScheme="whiteAlpha" onClick={tokenModal.onOpen}>
+              <Button size="sm" variant="ghost" color="rgba(255,255,255,0.9)" onClick={() => setTokenOpen(true)}>
                 API トークン
               </Button>
             </HStack>
@@ -609,772 +649,858 @@ export default function Page() {
 
       <Container maxW="7xl" py={8}>
         {error ? (
-          <Alert status="error" mb={6} borderRadius="lg" bg="red.900">
-            <AlertIcon />
-            <Box>
-              <AlertTitle>管理 API に接続できません</AlertTitle>
-              <AlertDescription fontSize="sm">
+          <Alert.Root status="error" mb={6} borderRadius="lg" bg="rgba(254,178,178,0.08)">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title>管理 API に接続できません</Alert.Title>
+              <Alert.Description fontSize="sm">
                 {error} — <Code>gitea-actions-vm serve</Code> が動作しているか、API の URL を確認してください。
-              </AlertDescription>
-            </Box>
-          </Alert>
+              </Alert.Description>
+            </Alert.Content>
+          </Alert.Root>
         ) : null}
 
         {loading && !overview ? (
           <Flex justify="center" py={24}>
-            <Spinner size="xl" color="purple.300" thickness="3px" />
+            <Spinner size="xl" color="#b794f4" />
           </Flex>
         ) : null}
 
         {overview ? (
-          <Tabs colorScheme="purple" variant="enclosed">
-            <TabList borderColor="whiteAlpha.200">
-              <Tab _selected={{ bg: 'whiteAlpha.100', borderColor: 'whiteAlpha.200' }}>概要</Tab>
-              <Tab _selected={{ bg: 'whiteAlpha.100', borderColor: 'whiteAlpha.200' }}>ランナー VM</Tab>
-              <Tab _selected={{ bg: 'whiteAlpha.100', borderColor: 'whiteAlpha.200' }}>イメージ</Tab>
-              <Tab _selected={{ bg: 'whiteAlpha.100', borderColor: 'whiteAlpha.200' }}>ラベル設定</Tab>
-            </TabList>
+          <Tabs.Root defaultValue="overview" colorPalette="purple" variant="line">
+            <Tabs.List borderColor="rgba(255,255,255,0.12)" gap={1}>
+              <Tabs.Trigger value="overview" color="rgba(255,255,255,0.85)" px={4} py={2}>
+                概要
+              </Tabs.Trigger>
+              <Tabs.Trigger value="instances" color="rgba(255,255,255,0.85)" px={4} py={2}>
+                ランナー VM
+              </Tabs.Trigger>
+              <Tabs.Trigger value="images" color="rgba(255,255,255,0.85)" px={4} py={2}>
+                イメージ
+              </Tabs.Trigger>
+              <Tabs.Trigger value="profiles" color="rgba(255,255,255,0.85)" px={4} py={2}>
+                ラベル設定
+              </Tabs.Trigger>
+            </Tabs.List>
 
-            <TabPanels>
-              <TabPanel px={0} pt={6}>
-                <SimpleGrid columns={{ base: 1, md: 2, lg: 5 }} spacing={4} mb={6}>
-                  <StatCard
-                    label="最大 VM 数"
-                    value={overview.maxVms > 0 ? overview.maxVms : '∞'}
-                    help={overview.mode === 'on-demand' ? 'オンデマンド（ジョブごとに作成）' : '常時プール'}
-                  />
-                  <StatCard
-                    label="VM の状態"
-                    value={running}
-                    help={stopped > 0 ? `${stopped} 台が停止中（回収待ち）` : 'すべて稼働中'}
-                  />
-                  <StatCard
-                    label="待機ジョブ"
-                    value={overview.queued}
-                    help={overview.queued > 0 ? '最大 VM 数に達したため順番待ち' : '待機なし'}
-                  />
-                  <StatCard label="イメージ" value={images.length} help="登録済みの cloud image" />
-                  <StatCard
-                    label="ラベル設定"
-                    value={profiles.length}
-                    help={overview.gitea.configured ? 'Gitea ランナー有効' : 'Gitea 未設定（idle VM）'}
-                  />
-                </SimpleGrid>
+            <Tabs.Content value="overview" pt={6}>
+              <SimpleGrid columns={{ base: 1, md: 2, lg: 5 }} gap={4} mb={6}>
+                <StatCard
+                  label="最大 VM 数"
+                  value={overview.maxVms > 0 ? overview.maxVms : '∞'}
+                  help={overview.mode === 'on-demand' ? 'オンデマンド（ジョブごとに作成）' : '常時プール'}
+                />
+                <StatCard
+                  label="VM の状態"
+                  value={running}
+                  help={
+                    instances.length === 0
+                      ? 'VM なし'
+                      : stopped > 0
+                        ? `${stopped} 台が停止中（回収待ち）`
+                        : 'すべて稼働中'
+                  }
+                />
+                <StatCard
+                  label="待機ジョブ"
+                  value={overview.queued}
+                  help={overview.queued > 0 ? '最大 VM 数に達したため順番待ち' : '待機なし'}
+                />
+                <StatCard label="イメージ" value={images.length} help="登録済みの cloud image" />
+                <StatCard
+                  label="ラベル設定"
+                  value={profiles.length}
+                  help={overview.gitea.configured ? 'Gitea ランナー有効' : 'Gitea 未設定（idle VM）'}
+                />
+              </SimpleGrid>
 
-                <SimpleGrid columns={{ base: 1, xl: 2 }} spacing={6}>
-                  <Card bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                    <CardHeader pb={2}>
-                      <Heading size="md">ネットワークと IP</Heading>
-                      <Text fontSize="sm" color="whiteAlpha.600">
-                        cloud-init が各 VM に静的設定します。
+              <SimpleGrid columns={{ base: 1, xl: 2 }} gap={6}>
+                <Panel>
+                  <Heading size="md">ネットワークと IP</Heading>
+                  <Text fontSize="sm" color={muted} mt={1}>
+                    cloud-init が各 VM に静的設定します。
+                  </Text>
+                  <SimpleGrid columns={{ base: 1, md: 2 }} gap={4} mt={4}>
+                    <InfoRow label="接続先">
+                      <Mono>
+                        {overview.network.mode === 'bridge'
+                          ? `bridge ${overview.network.bridge}`
+                          : `network ${overview.network.network}`}
+                      </Mono>
+                    </InfoRow>
+                    <InfoRow label="サブネット">
+                      <Mono>{overview.ip.cidr}</Mono>
+                    </InfoRow>
+                    <InfoRow label="IP レンジ">
+                      <Mono>{overview.ip.range}</Mono>
+                    </InfoRow>
+                    <InfoRow label="ゲートウェイ">
+                      <Mono>{overview.ip.gateway}</Mono>
+                    </InfoRow>
+                    <InfoRow label="DNS">
+                      <Mono>{dns.length ? dns.join(', ') : '—'}</Mono>
+                    </InfoRow>
+                    <InfoRow label="MAC プレフィックス">
+                      <Mono>{overview.ip.macPrefix}</Mono>
+                    </InfoRow>
+                  </SimpleGrid>
+                </Panel>
+
+                <Panel>
+                  <Heading size="md">ランナーとコントローラ</Heading>
+                  <Text fontSize="sm" color={muted} mt={1}>
+                    1 ジョブごとに VM を作成・削除します。
+                  </Text>
+                  <SimpleGrid columns={{ base: 1, md: 2 }} gap={4} mt={4}>
+                    <InfoRow label="Gitea">
+                      {overview.gitea.configured ? (
+                        <Mono>{overview.gitea.url}</Mono>
+                      ) : (
+                        <Badge colorPalette="orange" variant="subtle">
+                          未設定
+                        </Badge>
+                      )}
+                    </InfoRow>
+                    <InfoRow label="ランナー">
+                      <HStack gap={2} wrap="wrap">
+                        <Badge variant="subtle">{overview.gitea.runnerVersion}</Badge>
+                        <Badge colorPalette={overview.gitea.ephemeral ? 'green' : 'gray'} variant="subtle">
+                          {overview.gitea.ephemeral ? 'ephemeral' : 'persistent'}
+                        </Badge>
+                        <Badge colorPalette={overview.gitea.sudo ? 'orange' : 'green'} variant="subtle">
+                          sudo {overview.gitea.sudo ? 'on' : 'off'}
+                        </Badge>
+                      </HStack>
+                    </InfoRow>
+                    <InfoRow label="カタログ">
+                      <Mono>{overview.catalogFile}</Mono>
+                    </InfoRow>
+                    <InfoRow label="ライフサイクル">
+                      <Text fontSize="sm">
+                        reconcile {overview.controller.reconcileInterval} / 最大 {overview.controller.maxLifetime}
                       </Text>
-                    </CardHeader>
-                    <CardBody pt={2}>
-                      <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
-                        <Field label="接続先">
-                          <Mono>
-                            {overview.network.mode === 'bridge'
-                              ? `bridge ${overview.network.bridge}`
-                              : `network ${overview.network.network}`}
-                          </Mono>
-                        </Field>
-                        <Field label="サブネット">
-                          <Mono>{overview.ip.cidr}</Mono>
-                        </Field>
-                        <Field label="IP レンジ">
-                          <Mono>{overview.ip.range}</Mono>
-                        </Field>
-                        <Field label="ゲートウェイ">
-                          <Mono>{overview.ip.gateway}</Mono>
-                        </Field>
-                        <Field label="DNS">
-                          <Mono>{dns.length ? dns.join(', ') : '—'}</Mono>
-                        </Field>
-                        <Field label="MAC プレフィックス">
-                          <Mono>{overview.ip.macPrefix}</Mono>
-                        </Field>
-                      </SimpleGrid>
-                    </CardBody>
-                  </Card>
-
-                  <Card bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                    <CardHeader pb={2}>
-                      <Heading size="md">ランナーとコントローラ</Heading>
-                      <Text fontSize="sm" color="whiteAlpha.600">
-                        1 ジョブごとに VM を作成・削除します。
+                    </InfoRow>
+                    <InfoRow label="ストレージプール">
+                      <Mono>{overview.storage.pool}</Mono>
+                    </InfoRow>
+                    <InfoRow label="コントローラ">
+                      <Text fontSize="sm">
+                        稼働 {formatUptime(overview.uptimeSeconds)} / v{overview.version}
                       </Text>
-                    </CardHeader>
-                    <CardBody pt={2}>
-                      <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
-                        <Field label="Gitea">
-                          {overview.gitea.configured ? (
-                            <Mono>{overview.gitea.url}</Mono>
-                          ) : (
-                            <Badge colorScheme="orange" variant="subtle">
-                              未設定
-                            </Badge>
-                          )}
-                        </Field>
-                        <Field label="ランナー">
-                          <HStack spacing={2} wrap="wrap">
-                            <Badge variant="subtle">{overview.gitea.runnerVersion}</Badge>
-                            <Badge colorScheme={overview.gitea.ephemeral ? 'green' : 'gray'} variant="subtle">
-                              {overview.gitea.ephemeral ? 'ephemeral' : 'persistent'}
-                            </Badge>
-                            <Badge colorScheme={overview.gitea.sudo ? 'orange' : 'green'} variant="subtle">
-                              sudo {overview.gitea.sudo ? 'on' : 'off'}
-                            </Badge>
-                          </HStack>
-                        </Field>
-                        <Field label="カタログ">
-                          <Mono>{overview.catalogFile}</Mono>
-                        </Field>
-                        <Field label="ライフサイクル">
-                          <Text fontSize="sm">
-                            reconcile {overview.controller.reconcileInterval} / 最大 {overview.controller.maxLifetime}
-                          </Text>
-                        </Field>
-                        <Field label="ストレージプール">
-                          <Mono>{overview.storage.pool}</Mono>
-                        </Field>
-                        <Field label="コントローラ">
-                          <Text fontSize="sm">
-                            稼働 {formatUptime(overview.uptimeSeconds)} / v{overview.version}
-                          </Text>
-                        </Field>
-                      </SimpleGrid>
-                    </CardBody>
-                  </Card>
-                </SimpleGrid>
+                    </InfoRow>
+                  </SimpleGrid>
+                </Panel>
+              </SimpleGrid>
 
-                <Card mt={6} bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                  <CardHeader pb={2}>
-                    <Heading size="md">スケジューリング</Heading>
-                    <Text fontSize="sm" color="whiteAlpha.600">
-                      ジョブ開始時に VM を作るか、常時プールを維持するか、および最大 VM 数を設定します。
-                    </Text>
-                  </CardHeader>
-                  <CardBody pt={2}>
-                    <SimpleGrid columns={{ base: 1, md: 3 }} spacing={4}>
-                      <FormControl>
-                        <FormLabel fontSize="sm">モード</FormLabel>
-                        <Select
+              <Box mt={6}>
+                <Panel>
+                  <Heading size="md">スケジューリング</Heading>
+                  <Text fontSize="sm" color={muted} mt={1}>
+                    ジョブ開始時に VM を作るか、常時プールを維持するか、および最大 VM 数を設定します。
+                  </Text>
+                  <SimpleGrid columns={{ base: 1, md: 3 }} gap={4} mt={4}>
+                    <Field.Root>
+                      <FieldLabel>モード</FieldLabel>
+                      <NativeSelect.Root>
+                        <NativeSelect.Field
                           id="settings-mode"
                           value={settingsDraft.mode}
                           onChange={(event) => setSettingsDraft({ ...settingsDraft, mode: event.target.value })}
+                          {...inputStyle}
                         >
                           <option value="on-demand">on-demand（ジョブ開始時に作成・完了で削除）</option>
                           <option value="pool">pool（常時 poolSize 台を維持）</option>
-                        </Select>
-                      </FormControl>
-                      <FormControl>
-                        <FormLabel fontSize="sm">最大 VM 数</FormLabel>
-                        <Input
-                          id="settings-max-vms"
-                          type="number"
-                          min={0}
-                          value={settingsDraft.maxVms}
-                          onChange={(event) => setSettingsDraft({ ...settingsDraft, maxVms: event.target.value })}
-                        />
-                        <FormHelperText>0 で無制限。全プロファイル合計の上限です。</FormHelperText>
-                      </FormControl>
-                      <FormControl>
-                        <FormLabel fontSize="sm">Gitea Webhook URL</FormLabel>
-                        <Input isReadOnly value={webhookURL} />
-                        <FormHelperText>
-                          {overview.webhookConfigured
-                            ? '署名シークレット設定済み（workflow_job）'
-                            : 'GAV_GITEA_WEBHOOK_SECRET が未設定です（署名検証なし）'}
-                        </FormHelperText>
-                      </FormControl>
-                    </SimpleGrid>
-                    <Flex justify="flex-end" mt={4}>
-                      <Button size="sm" colorScheme="purple" onClick={saveSettings} isLoading={busy === 'save-settings'}>
-                        設定を保存
-                      </Button>
-                    </Flex>
-                  </CardBody>
-                </Card>
-              </TabPanel>
+                        </NativeSelect.Field>
+                        <NativeSelect.Indicator />
+                      </NativeSelect.Root>
+                    </Field.Root>
+                    <Field.Root>
+                      <FieldLabel>最大 VM 数</FieldLabel>
+                      <Input style={inputInline}
+                        id="settings-max-vms"
+                        type="number"
+                        min={0}
+                        value={settingsDraft.maxVms}
+                        onChange={(event) => setSettingsDraft({ ...settingsDraft, maxVms: event.target.value })}
+                        {...inputStyle}
+                      />
+                      <Field.HelperText color={faint} fontSize="xs">
+                        0 で無制限。全プロファイル合計の上限です。
+                      </Field.HelperText>
+                    </Field.Root>
+                    <Field.Root>
+                      <FieldLabel>Gitea Webhook URL</FieldLabel>
+                      <Input style={inputInline} readOnly value={webhookURL} {...inputStyle} />
+                      <Field.HelperText color={faint} fontSize="xs">
+                        {overview.webhookConfigured
+                          ? '署名シークレット設定済み（workflow_job）'
+                          : 'GAV_GITEA_WEBHOOK_SECRET が未設定です（署名検証なし）'}
+                      </Field.HelperText>
+                    </Field.Root>
+                  </SimpleGrid>
+                  <Flex justify="flex-end" mt={4}>
+                    <Button
+                      size="sm"
+                      colorPalette="purple"
+                      onClick={saveSettings}
+                      loading={busy === 'save-settings'}
+                      loadingText="保存中"
+                    >
+                      設定を保存
+                    </Button>
+                  </Flex>
+                </Panel>
+              </Box>
+            </Tabs.Content>
 
-              <TabPanel px={0} pt={6}>
-                <Card bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                  <CardHeader>
-                    <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
-                      <Box>
-                        <Heading size="md">ランナー VM</Heading>
-                        <Text fontSize="sm" color="whiteAlpha.600">
-                          プロファイル（ラベル）ごとに VM を維持し、1 ジョブ終了後に自動で入れ替えます。
-                          {overview.queued > 0 ? ` 待機中: ${overview.queued} ジョブ` : ''}
-                        </Text>
-                      </Box>
-                      <HStack>
-                        <Select
-                          size="sm"
-                          maxW="220px"
-                          value={selectedProfile}
-                          onChange={(event) => setSelectedProfile(event.target.value)}
-                          bg="whiteAlpha.100"
-                          borderColor="whiteAlpha.200"
-                          isDisabled={!profiles.length}
-                        >
-                          {profiles.map((profile) => (
-                            <option key={profile.name} value={profile.name}>
-                              {profile.name} ({(profile.labels ?? []).join(', ') || 'idle'})
-                            </option>
-                          ))}
-                        </Select>
-                        <Button
-                          size="sm"
-                          colorScheme="purple"
-                          onClick={createVm}
-                          isDisabled={!profiles.length}
-                          isLoading={busy === 'create'}
-                          loadingText="作成中"
-                        >
-                          VM を作成
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={reconcile}
-                          isLoading={busy === 'reconcile'}
-                          loadingText="実行中"
-                        >
-                          Reconcile
-                        </Button>
-                      </HStack>
-                    </Flex>
-                  </CardHeader>
-                  <CardBody pt={0}>
-                    <TableContainer>
-                      <Table size="sm" variant="simple">
-                        <Thead>
-                          <Tr>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">名前</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">プロファイル</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">ジョブ</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">状態</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">IP</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">ラベル</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">リソース</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" isNumeric>経過</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" />
-                          </Tr>
-                        </Thead>
-                        <Tbody>
-                          {instances.map((inst) => (
-                            <Tr key={inst.name}>
-                              <Td borderColor="whiteAlpha.100">
-                                <Text fontWeight="semibold">{inst.name}</Text>
-                                <Text fontSize="xs" color="whiteAlpha.500">
-                                  {inst.osId} / {inst.imageId}
-                                </Text>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Mono>{inst.profile || 'default'}</Mono>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Text fontSize="xs">
-                                  {inst.jobId ? `#${inst.jobId}` : '—'}
-                                </Text>
-                                {inst.repo ? (
-                                  <Text fontSize="xs" color="whiteAlpha.500">
-                                    {inst.repo}
-                                  </Text>
-                                ) : null}
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Badge colorScheme={stateScheme(inst.state)} variant="subtle">
-                                  {inst.state}
-                                </Badge>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Mono>{inst.ip}</Mono>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Labels labels={inst.labels ?? []} />
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Text fontSize="xs" color="whiteAlpha.700">
-                                  {inst.vcpus} vCPU / {inst.memoryMb} MiB / {inst.diskGb} GiB
-                                </Text>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100" isNumeric>
-                                {formatAge(inst.ageSeconds)}
-                              </Td>
-                              <Td borderColor="whiteAlpha.100" textAlign="right">
-                                <Button
-                                  size="xs"
-                                  colorScheme="red"
-                                  variant="ghost"
-                                  onClick={() => destroyVm(inst.name)}
-                                  isLoading={busy === `destroy:${inst.name}`}
-                                >
-                                  削除
-                                </Button>
-                              </Td>
-                            </Tr>
-                          ))}
-                        </Tbody>
-                      </Table>
-                    </TableContainer>
-                    {instances.length === 0 ? (
-                      <Box textAlign="center" py={12} color="whiteAlpha.500">
-                        <Text>管理下の VM はありません。</Text>
-                        <Text fontSize="sm" mt={1}>
-                          {overview.mode === 'on-demand'
-                            ? 'ジョブが queued になると Gitea webhook 経由で VM が作成されます。'
-                            : '「VM を作成」で 1 台起動するか、プロファイルのプールサイズを設定して Reconcile してください。'}
-                        </Text>
-                      </Box>
-                    ) : null}
-                  </CardBody>
-                </Card>
+            <Tabs.Content value="instances" pt={6}>
+              <Panel>
+                <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
+                  <Box>
+                    <Heading size="md">ランナー VM</Heading>
+                    <Text fontSize="sm" color={muted} mt={1}>
+                      プロファイル（ラベル）ごとに VM を維持し、1 ジョブ終了後に自動で入れ替えます。
+                      {overview.queued > 0 ? ` 待機中: ${overview.queued} ジョブ` : ''}
+                    </Text>
+                  </Box>
+                  <HStack gap={2} wrap="wrap">
+                    <NativeSelect.Root width="220px" disabled={!profiles.length}>
+                      <NativeSelect.Field
+                        id="vm-profile"
+                        value={selectedProfile}
+                        onChange={(event) => setSelectedProfile(event.target.value)}
+                        {...inputStyle}
+                      >
+                        {profiles.map((profile) => (
+                          <option key={profile.name} value={profile.name}>
+                            {profile.name} ({(profile.labels ?? []).join(', ') || 'idle'})
+                          </option>
+                        ))}
+                      </NativeSelect.Field>
+                      <NativeSelect.Indicator />
+                    </NativeSelect.Root>
+                    <Button
+                      size="sm"
+                      colorPalette="purple"
+                      onClick={createVm}
+                      disabled={!profiles.length}
+                      loading={busy === 'create'}
+                      loadingText="作成中"
+                    >
+                      VM を作成
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      color="#f7fafc"
+                      borderColor="rgba(255,255,255,0.2)"
+                      onClick={reconcile}
+                      loading={busy === 'reconcile'}
+                      loadingText="実行中"
+                    >
+                      Reconcile
+                    </Button>
+                  </HStack>
+                </Flex>
 
-                {overview.queue.length > 0 ? (
-                  <Card mt={6} bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                    <CardHeader pb={2}>
-                      <Heading size="md">待機キュー</Heading>
-                      <Text fontSize="sm" color="whiteAlpha.600">
-                        最大 VM 数に達したため、空きが出るまで順番に待っています（先入れ先出し）。
-                      </Text>
-                    </CardHeader>
-                    <CardBody pt={0}>
-                      <TableContainer>
-                        <Table size="sm" variant="simple">
-                          <Thead>
-                            <Tr>
-                              <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" isNumeric>順番</Th>
-                              <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">ジョブ</Th>
-                              <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">リポジトリ</Th>
-                              <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">ラベル</Th>
-                              <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" isNumeric>待機時間</Th>
-                            </Tr>
-                          </Thead>
-                          <Tbody>
-                            {overview.queue.map((job) => (
-                              <Tr key={job.jobId}>
-                                <Td borderColor="whiteAlpha.100" isNumeric>{job.position}</Td>
-                                <Td borderColor="whiteAlpha.100">
-                                  <Text fontSize="xs">#{job.jobId}</Text>
-                                </Td>
-                                <Td borderColor="whiteAlpha.100">
-                                  <Text fontSize="xs" color="whiteAlpha.700">{job.repo || '—'}</Text>
-                                </Td>
-                                <Td borderColor="whiteAlpha.100"><Labels labels={job.labels ?? []} /></Td>
-                                <Td borderColor="whiteAlpha.100" isNumeric>{formatAge(job.waitingSeconds)}</Td>
-                              </Tr>
-                            ))}
-                          </Tbody>
-                        </Table>
-                      </TableContainer>
-                    </CardBody>
-                  </Card>
+                <Box mt={4} overflowX="auto">
+                  <Table.Root size="sm" variant="line" color="#f7fafc">
+                    <Table.Header>
+                      <Table.Row>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">名前</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">プロファイル</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ジョブ</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">状態</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">IP</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ラベル</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">リソース</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" textAlign="end">経過</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" />
+                      </Table.Row>
+                    </Table.Header>
+                    <Table.Body>
+                      {instances.map((inst) => (
+                        <Table.Row key={inst.name}>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Text fontWeight="semibold">{inst.name}</Text>
+                            <Text fontSize="xs" color={faint}>
+                              {inst.osId} / {inst.imageId}
+                            </Text>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Mono>{inst.profile || 'default'}</Mono>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Text fontSize="xs">{inst.jobId ? `#${inst.jobId}` : '—'}</Text>
+                            {inst.repo ? (
+                              <Text fontSize="xs" color={faint}>
+                                {inst.repo}
+                              </Text>
+                            ) : null}
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Badge colorPalette={statePalette(inst.state)} variant="subtle">
+                              {inst.state}
+                            </Badge>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Mono>{inst.ip}</Mono>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Labels labels={inst.labels ?? []} />
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Text fontSize="xs" color="rgba(255,255,255,0.72)">
+                              {inst.vcpus} vCPU / {inst.memoryMb} MiB / {inst.diskGb} GiB
+                            </Text>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                            {formatAge(inst.ageSeconds)}
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                            <Button
+                              size="xs"
+                              colorPalette="red"
+                              variant="ghost"
+                              onClick={() => destroyVm(inst.name)}
+                              loading={busy === `destroy:${inst.name}`}
+                              loadingText="削除中"
+                            >
+                              削除
+                            </Button>
+                          </Table.Cell>
+                        </Table.Row>
+                      ))}
+                    </Table.Body>
+                  </Table.Root>
+                </Box>
+                {instances.length === 0 ? (
+                  <Box textAlign="center" py={12} color={faint}>
+                    <Text>管理下の VM はありません。</Text>
+                    <Text fontSize="sm" mt={1}>
+                      {overview.mode === 'on-demand'
+                        ? 'ジョブが queued になると Gitea webhook 経由で VM が作成されます。'
+                        : '「VM を作成」で 1 台起動するか、プロファイルのプールサイズを設定して Reconcile してください。'}
+                    </Text>
+                  </Box>
                 ) : null}
-              </TabPanel>
+              </Panel>
 
-              <TabPanel px={0} pt={6}>
-                <Card bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                  <CardHeader>
-                    <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
-                      <Box>
-                        <Heading size="md">イメージ</Heading>
-                        <Text fontSize="sm" color="whiteAlpha.600">
-                          ホスト上の qcow2 cloud image を登録します。ラベル設定から参照します。
-                        </Text>
-                      </Box>
-                      <Button size="sm" colorScheme="purple" onClick={openAddImage}>
-                        イメージを追加
-                      </Button>
-                    </Flex>
-                  </CardHeader>
-                  <CardBody pt={0}>
-                    <TableContainer>
-                      <Table size="sm" variant="simple">
-                        <Thead>
-                          <Tr>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">ID</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">表示名</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">パス</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">OS / Arch</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">追加パッケージ</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" />
-                          </Tr>
-                        </Thead>
-                        <Tbody>
-                          {images.map((image) => (
-                            <Tr key={image.id}>
-                              <Td borderColor="whiteAlpha.100">
-                                <Mono>{image.id}</Mono>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">{image.name}</Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Mono>{image.path}</Mono>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                {image.osId} / {image.arch}
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                {(image.packages ?? []).length ? (
-                                  <Labels labels={image.packages ?? []} />
-                                ) : (
-                                  <Text fontSize="xs" color="whiteAlpha.500">
-                                    既定（GAV_CLOUD_INIT_PACKAGES）
-                                  </Text>
-                                )}
-                              </Td>
-                              <Td borderColor="whiteAlpha.100" textAlign="right">
-                                <HStack justify="flex-end" spacing={1}>
-                                  <Button size="xs" variant="ghost" onClick={() => openEditImage(image)}>
-                                    編集
-                                  </Button>
-                                  <Button
-                                    size="xs"
-                                    colorScheme="red"
-                                    variant="ghost"
-                                    onClick={() => deleteImage(image)}
-                                    isLoading={busy === `delete-image:${image.id}`}
-                                  >
-                                    削除
-                                  </Button>
-                                </HStack>
-                              </Td>
-                            </Tr>
+              {overview.queue.length > 0 ? (
+                <Box mt={6}>
+                  <Panel>
+                    <Heading size="md">待機キュー</Heading>
+                    <Text fontSize="sm" color={muted} mt={1}>
+                      最大 VM 数に達したため、空きが出るまで順番に待っています（先入れ先出し）。
+                    </Text>
+                    <Box mt={4} overflowX="auto">
+                      <Table.Root size="sm" variant="line" color="#f7fafc">
+                        <Table.Header>
+                          <Table.Row>
+                            <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" textAlign="end">順番</Table.ColumnHeader>
+                            <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ジョブ</Table.ColumnHeader>
+                            <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">リポジトリ</Table.ColumnHeader>
+                            <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ラベル</Table.ColumnHeader>
+                            <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" textAlign="end">待機時間</Table.ColumnHeader>
+                          </Table.Row>
+                        </Table.Header>
+                        <Table.Body>
+                          {overview.queue.map((job) => (
+                            <Table.Row key={job.jobId}>
+                              <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                                {job.position}
+                              </Table.Cell>
+                              <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                                <Text fontSize="xs">#{job.jobId}</Text>
+                              </Table.Cell>
+                              <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                                <Text fontSize="xs" color="rgba(255,255,255,0.72)">
+                                  {job.repo || '—'}
+                                </Text>
+                              </Table.Cell>
+                              <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                                <Labels labels={job.labels ?? []} />
+                              </Table.Cell>
+                              <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                                {formatAge(job.waitingSeconds)}
+                              </Table.Cell>
+                            </Table.Row>
                           ))}
-                        </Tbody>
-                      </Table>
-                    </TableContainer>
-                    {images.length === 0 ? (
-                      <Box textAlign="center" py={12} color="whiteAlpha.500">
-                        <Text>イメージがありません。「イメージを追加」から qcow2 を登録してください。</Text>
-                      </Box>
-                    ) : null}
-                  </CardBody>
-                </Card>
-              </TabPanel>
+                        </Table.Body>
+                      </Table.Root>
+                    </Box>
+                  </Panel>
+                </Box>
+              ) : null}
+            </Tabs.Content>
 
-              <TabPanel px={0} pt={6}>
-                <Card bg="whiteAlpha.50" borderWidth="1px" borderColor="whiteAlpha.100" borderRadius="xl">
-                  <CardHeader>
-                    <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
-                      <Box>
-                        <Heading size="md">ラベル設定（プロファイル）</Heading>
-                        <Text fontSize="sm" color="whiteAlpha.600">
-                          Gitea の runs-on ラベルごとに、イメージと vCPU・メモリ・ディスク・プールサイズを設定します。
-                        </Text>
-                      </Box>
-                      <Button size="sm" colorScheme="purple" onClick={openAddProfile} isDisabled={!images.length}>
-                        ラベル設定を追加
-                      </Button>
-                    </Flex>
-                  </CardHeader>
-                  <CardBody pt={0}>
-                    <TableContainer>
-                      <Table size="sm" variant="simple">
-                        <Thead>
-                          <Tr>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">名前</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">ラベル</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">イメージ</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100">リソース</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" isNumeric>プール</Th>
-                            <Th color="whiteAlpha.500" borderColor="whiteAlpha.100" />
-                          </Tr>
-                        </Thead>
-                        <Tbody>
-                          {profiles.map((profile) => (
-                            <Tr key={profile.name}>
-                              <Td borderColor="whiteAlpha.100">
-                                <Text fontWeight="semibold">{profile.name}</Text>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Labels labels={profile.labels ?? []} />
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <Mono>{profile.imageId}</Mono>
-                              </Td>
-                              <Td borderColor="whiteAlpha.100">
-                                <ResourceSummary
-                                  vcpus={profile.vcpus}
-                                  memoryMb={profile.memoryMb}
-                                  diskGb={profile.diskGb}
-                                />
-                              </Td>
-                              <Td borderColor="whiteAlpha.100" isNumeric>
-                                {profile.poolSize}
-                              </Td>
-                              <Td borderColor="whiteAlpha.100" textAlign="right">
-                                <HStack justify="flex-end" spacing={1}>
-                                  <Button size="xs" variant="ghost" onClick={() => openEditProfile(profile)}>
-                                    編集
-                                  </Button>
-                                  <Button
-                                    size="xs"
-                                    colorScheme="red"
-                                    variant="ghost"
-                                    onClick={() => deleteProfile(profile)}
-                                    isLoading={busy === `delete-profile:${profile.name}`}
-                                  >
-                                    削除
-                                  </Button>
-                                </HStack>
-                              </Td>
-                            </Tr>
-                          ))}
-                        </Tbody>
-                      </Table>
-                    </TableContainer>
-                    {profiles.length === 0 ? (
-                      <Box textAlign="center" py={12} color="whiteAlpha.500">
-                        <Text>ラベル設定がありません。</Text>
-                        <Text fontSize="sm" mt={1}>
-                          イメージを追加してから、ラベルとリソースを設定してください。
-                        </Text>
-                      </Box>
-                    ) : null}
-                  </CardBody>
-                </Card>
-              </TabPanel>
-            </TabPanels>
-          </Tabs>
+            <Tabs.Content value="images" pt={6}>
+              <Panel>
+                <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
+                  <Box>
+                    <Heading size="md">イメージ</Heading>
+                    <Text fontSize="sm" color={muted} mt={1}>
+                      ホスト上の qcow2 cloud image を登録します。ラベル設定から参照します。
+                    </Text>
+                  </Box>
+                  <Button size="sm" colorPalette="purple" onClick={openAddImage}>
+                    イメージを追加
+                  </Button>
+                </Flex>
+                <Box mt={4} overflowX="auto">
+                  <Table.Root size="sm" variant="line" color="#f7fafc">
+                    <Table.Header>
+                      <Table.Row>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ID</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">表示名</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">パス</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">OS / Arch</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">追加パッケージ</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" />
+                      </Table.Row>
+                    </Table.Header>
+                    <Table.Body>
+                      {images.map((image) => (
+                        <Table.Row key={image.id}>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Mono>{image.id}</Mono>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">{image.name}</Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Mono>{image.path}</Mono>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            {image.osId} / {image.arch}
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            {(image.packages ?? []).length ? (
+                              <Labels labels={image.packages ?? []} />
+                            ) : (
+                              <Text fontSize="xs" color={faint}>
+                                既定（GAV_CLOUD_INIT_PACKAGES）
+                              </Text>
+                            )}
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                            <HStack justify="flex-end" gap={1}>
+                              <Button size="xs" variant="ghost" color="#f7fafc" onClick={() => openEditImage(image)}>
+                                編集
+                              </Button>
+                              <Button
+                                size="xs"
+                                colorPalette="red"
+                                variant="ghost"
+                                onClick={() => deleteImage(image)}
+                                loading={busy === `delete-image:${image.id}`}
+                                loadingText="削除中"
+                              >
+                                削除
+                              </Button>
+                            </HStack>
+                          </Table.Cell>
+                        </Table.Row>
+                      ))}
+                    </Table.Body>
+                  </Table.Root>
+                </Box>
+                {images.length === 0 ? (
+                  <Box textAlign="center" py={12} color={faint}>
+                    <Text>イメージがありません。「イメージを追加」から qcow2 を登録してください。</Text>
+                  </Box>
+                ) : null}
+              </Panel>
+            </Tabs.Content>
+
+            <Tabs.Content value="profiles" pt={6}>
+              <Panel>
+                <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
+                  <Box>
+                    <Heading size="md">ラベル設定（プロファイル）</Heading>
+                    <Text fontSize="sm" color={muted} mt={1}>
+                      Gitea の runs-on ラベルごとに、イメージと vCPU・メモリ・ディスク・プールサイズを設定します。
+                    </Text>
+                  </Box>
+                  <Button size="sm" colorPalette="purple" onClick={openAddProfile} disabled={!images.length}>
+                    ラベル設定を追加
+                  </Button>
+                </Flex>
+                <Box mt={4} overflowX="auto">
+                  <Table.Root size="sm" variant="line" color="#f7fafc">
+                    <Table.Header>
+                      <Table.Row>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">名前</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">ラベル</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">イメージ</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)">リソース</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" textAlign="end">プール</Table.ColumnHeader>
+                        <Table.ColumnHeader color={muted} borderColor="rgba(255,255,255,0.1)" />
+                      </Table.Row>
+                    </Table.Header>
+                    <Table.Body>
+                      {profiles.map((profile) => (
+                        <Table.Row key={profile.name}>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Text fontWeight="semibold">{profile.name}</Text>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Labels labels={profile.labels ?? []} />
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <Mono>{profile.imageId}</Mono>
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)">
+                            <ResourceSummary
+                              vcpus={profile.vcpus}
+                              memoryMb={profile.memoryMb}
+                              diskGb={profile.diskGb}
+                            />
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                            {profile.poolSize}
+                          </Table.Cell>
+                          <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
+                            <HStack justify="flex-end" gap={1}>
+                              <Button size="xs" variant="ghost" color="#f7fafc" onClick={() => openEditProfile(profile)}>
+                                編集
+                              </Button>
+                              <Button
+                                size="xs"
+                                colorPalette="red"
+                                variant="ghost"
+                                onClick={() => deleteProfile(profile)}
+                                loading={busy === `delete-profile:${profile.name}`}
+                                loadingText="削除中"
+                              >
+                                削除
+                              </Button>
+                            </HStack>
+                          </Table.Cell>
+                        </Table.Row>
+                      ))}
+                    </Table.Body>
+                  </Table.Root>
+                </Box>
+                {profiles.length === 0 ? (
+                  <Box textAlign="center" py={12} color={faint}>
+                    <Text>ラベル設定がありません。</Text>
+                    <Text fontSize="sm" mt={1}>
+                      イメージを追加してから、ラベルとリソースを設定してください。
+                    </Text>
+                  </Box>
+                ) : null}
+              </Panel>
+            </Tabs.Content>
+          </Tabs.Root>
         ) : null}
 
         {overview ? (
-          <Flex mt={6} justify="space-between" wrap="wrap" gap={2} color="whiteAlpha.400" fontSize="xs">
+          <Flex mt={6} justify="space-between" wrap="wrap" gap={2} color="rgba(255,255,255,0.35)" fontSize="xs">
             <Text>API: {API_BASE || 'same origin'} / 5 秒ごとに自動更新</Text>
             <Text>{updatedAt ? `最終更新 ${updatedAt.toLocaleTimeString('ja-JP')}` : '未更新'}</Text>
           </Flex>
         ) : null}
       </Container>
 
-      <Modal isOpen={tokenModal.isOpen} onClose={tokenModal.onClose} isCentered>
-        <ModalOverlay />
-        <ModalContent bg="gray.800">
-          <ModalHeader>管理 API トークン</ModalHeader>
-          <ModalCloseButton />
-          <ModalBody>
-            <Text fontSize="sm" color="whiteAlpha.600" mb={3}>
-              サーバで <Code>GAV_HTTP_TOKEN</Code> を設定した場合に入力してください。ブラウザの localStorage
-              に保存されます。
+      <Dialog.Root open={tokenOpen} onOpenChange={(details) => setTokenOpen(details.open)}>
+        <Dialog.Backdrop bg="rgba(0,0,0,0.7)" />
+        <Dialog.Positioner>
+          <Dialog.Content bg="#1a202c" color="#f7fafc" borderWidth="1px" borderColor="rgba(255,255,255,0.12)" borderRadius="xl">
+            <Dialog.Header>
+              <Dialog.Title fontSize="lg">管理 API トークン</Dialog.Title>
+            </Dialog.Header>
+            <Dialog.CloseTrigger color="rgba(255,255,255,0.6)" />
+            <Dialog.Body>
+              <Text fontSize="sm" color={muted} mb={3}>
+                サーバで <Code>GAV_HTTP_TOKEN</Code> を設定した場合に入力してください。ブラウザの localStorage
+                に保存されます。
+              </Text>
+              <Input style={inputInline}
+                type="password"
+                placeholder="トークン"
+                value={tokenDraft}
+                onChange={(event) => setTokenDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') saveToken();
+                }}
+                autoFocus
+                {...inputStyle}
+              />
+            </Dialog.Body>
+            <Dialog.Footer>
+              <Button
+                variant="ghost"
+                color="#f7fafc"
+                mr={3}
+                onClick={() => {
+                  window.localStorage.removeItem(TOKEN_KEY);
+                  setToken('');
+                  setTokenDraft('');
+                  setTokenOpen(false);
+                }}
+              >
+                クリア
+              </Button>
+              <Button colorPalette="purple" onClick={saveToken}>
+                保存
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Positioner>
+      </Dialog.Root>
+
+      <Dialog.Root open={imageOpen} onOpenChange={(details) => setImageOpen(details.open)} size="xl">
+        <Dialog.Backdrop bg="rgba(0,0,0,0.7)" />
+        <Dialog.Positioner>
+          <Dialog.Content bg="#1a202c" color="#f7fafc" borderWidth="1px" borderColor="rgba(255,255,255,0.12)" borderRadius="xl">
+            <Dialog.Header>
+              <Dialog.Title fontSize="lg">
+                {editingImage ? `イメージ ${editingImage} を編集` : 'イメージを追加'}
+              </Dialog.Title>
+            </Dialog.Header>
+            <Dialog.CloseTrigger color="rgba(255,255,255,0.6)" />
+            <Dialog.Body>
+              <SimpleGrid columns={{ base: 1, md: 2 }} gap={4}>
+                <Field.Root required>
+                  <FieldLabel>ID</FieldLabel>
+                  <Input style={inputInline}
+                    id="image-id"
+                    placeholder="debian12"
+                    value={imageDraft.id}
+                    disabled={editingImage !== null}
+                    onChange={(event) => setImageDraft({ ...imageDraft, id: event.target.value })}
+                    {...inputStyle}
+                  />
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>表示名</FieldLabel>
+                  <Input style={inputInline}
+                    id="image-name"
+                    placeholder="Debian 12"
+                    value={imageDraft.name}
+                    onChange={(event) => setImageDraft({ ...imageDraft, name: event.target.value })}
+                    {...inputStyle}
+                  />
+                </Field.Root>
+                <Field.Root required gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>qcow2 ファイルのパス</FieldLabel>
+                  <Input style={inputInline}
+                    id="image-path"
+                    placeholder="/var/lib/libvirt/images/debian-12-genericcloud-amd64.qcow2"
+                    value={imageDraft.path}
+                    onChange={(event) => setImageDraft({ ...imageDraft, path: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    コントローラ（ホスト）から読める絶対パス。qcow2 のみ対応します。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root required>
+                  <FieldLabel>OS ID（osinfo short-id）</FieldLabel>
+                  <Input style={inputInline}
+                    id="image-osid"
+                    placeholder="debian12"
+                    value={imageDraft.osId}
+                    onChange={(event) => setImageDraft({ ...imageDraft, osId: event.target.value })}
+                    {...inputStyle}
+                  />
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>アーキテクチャ</FieldLabel>
+                  <NativeSelect.Root>
+                    <NativeSelect.Field
+                      id="image-arch"
+                      value={imageDraft.arch}
+                      onChange={(event) => setImageDraft({ ...imageDraft, arch: event.target.value })}
+                      {...inputStyle}
+                    >
+                      <option value="x86_64">x86_64</option>
+                      <option value="aarch64">aarch64</option>
+                    </NativeSelect.Field>
+                    <NativeSelect.Indicator />
+                  </NativeSelect.Root>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>追加パッケージ（ライブラリ）</FieldLabel>
+                  <Input style={inputInline}
+                    id="image-packages"
+                    placeholder="git, nodejs, jq"
+                    value={imageDraft.packages}
+                    onChange={(event) => setImageDraft({ ...imageDraft, packages: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    カンマ区切り。OS ごとにパッケージ名が異なる場合に指定します
+                    （例: Debian/Ubuntu は `libvirt-dev`、RHEL/Fedora は `libvirt-devel`、
+                    `libssl-dev` / `openssl-devel` など）。空欄なら
+                    `GAV_CLOUD_INIT_PACKAGES` の既定値（git, nodejs）を使います。
+                  </Field.HelperText>
+                </Field.Root>
+              </SimpleGrid>
+            </Dialog.Body>
+            <Dialog.Footer>
+              <Button variant="ghost" color="#f7fafc" mr={3} onClick={() => setImageOpen(false)}>
+                キャンセル
+              </Button>
+              <Button colorPalette="purple" onClick={saveImage} loading={busy === 'save-image'} loadingText="保存中">
+                保存
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Positioner>
+      </Dialog.Root>
+
+      <Dialog.Root open={profileOpen} onOpenChange={(details) => setProfileOpen(details.open)} size="xl">
+        <Dialog.Backdrop bg="rgba(0,0,0,0.7)" />
+        <Dialog.Positioner>
+          <Dialog.Content bg="#1a202c" color="#f7fafc" borderWidth="1px" borderColor="rgba(255,255,255,0.12)" borderRadius="xl">
+            <Dialog.Header>
+              <Dialog.Title fontSize="lg">
+                {editingProfile ? `ラベル設定 ${editingProfile} を編集` : 'ラベル設定を追加'}
+              </Dialog.Title>
+            </Dialog.Header>
+            <Dialog.CloseTrigger color="rgba(255,255,255,0.6)" />
+            <Dialog.Body>
+              <SimpleGrid columns={{ base: 1, md: 2 }} gap={4}>
+                <Field.Root required>
+                  <FieldLabel>名前</FieldLabel>
+                  <Input style={inputInline}
+                    id="profile-name"
+                    placeholder="ubuntu-standard"
+                    value={profileDraft.name}
+                    disabled={editingProfile !== null}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, name: event.target.value })}
+                    {...inputStyle}
+                  />
+                </Field.Root>
+                <Field.Root required>
+                  <FieldLabel>イメージ</FieldLabel>
+                  <NativeSelect.Root>
+                    <NativeSelect.Field
+                      id="profile-image"
+                      value={profileDraft.imageId}
+                      onChange={(event) => setProfileDraft({ ...profileDraft, imageId: event.target.value })}
+                      {...inputStyle}
+                    >
+                      {images.map((image) => (
+                        <option key={image.id} value={image.id}>
+                          {image.id} — {image.name}
+                        </option>
+                      ))}
+                    </NativeSelect.Field>
+                    <NativeSelect.Indicator />
+                  </NativeSelect.Root>
+                </Field.Root>
+                <Field.Root required gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>Gitea ラベル</FieldLabel>
+                  <Input style={inputInline}
+                    id="profile-labels"
+                    placeholder="ubuntu-24.04, linux"
+                    value={profileDraft.labels}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, labels: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    カンマ区切り。`ubuntu-24.04` は自動的に `ubuntu-24.04:host`（host モード）になります。
+                    `:docker://` は未対応です。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>vCPU</FieldLabel>
+                  <Input style={inputInline}
+                    id="profile-vcpus"
+                    type="number"
+                    min={0}
+                    value={profileDraft.vcpus}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, vcpus: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    0 でイメージ（osinfo）の既定値
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>メモリ（MiB）</FieldLabel>
+                  <Input style={inputInline}
+                    id="profile-memory"
+                    type="number"
+                    min={0}
+                    value={profileDraft.memoryMb}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, memoryMb: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    0 で osinfo の推奨値
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>ディスク（GiB）</FieldLabel>
+                  <Input style={inputInline}
+                    id="profile-disk"
+                    type="number"
+                    min={0}
+                    value={profileDraft.diskGb}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, diskGb: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    0 で osinfo の推奨値
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root>
+                  <FieldLabel>プールサイズ</FieldLabel>
+                  <Input style={inputInline}
+                    id="profile-pool"
+                    type="number"
+                    min={0}
+                    value={profileDraft.poolSize}
+                    onChange={(event) => setProfileDraft({ ...profileDraft, poolSize: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    on-demand: 同時実行の上限 / pool: 維持する台数（0 は無制限・上限なし）
+                  </Field.HelperText>
+                </Field.Root>
+              </SimpleGrid>
+            </Dialog.Body>
+            <Dialog.Footer>
+              <Button variant="ghost" color="#f7fafc" mr={3} onClick={() => setProfileOpen(false)}>
+                キャンセル
+              </Button>
+              <Button colorPalette="purple" onClick={saveProfile} loading={busy === 'save-profile'} loadingText="保存中">
+                保存
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Positioner>
+      </Dialog.Root>
+
+      {notice ? (
+        <Box
+          position="fixed"
+          right={6}
+          bottom={6}
+          zIndex={2000}
+          maxW="420px"
+          bg="#1a202c"
+          borderWidth="1px"
+          borderColor="rgba(255,255,255,0.14)"
+          borderLeftWidth="4px"
+          borderLeftColor={notice.type === 'error' ? '#fc8181' : notice.type === 'warning' ? '#f6ad55' : '#68d391'}
+          borderRadius="lg"
+          px={4}
+          py={3}
+          boxShadow="0 10px 30px rgba(0,0,0,0.4)"
+        >
+          <Text fontWeight="semibold" fontSize="sm">
+            {notice.title}
+          </Text>
+          {notice.description ? (
+            <Text fontSize="xs" color={muted} mt={1} wordBreak="break-word">
+              {notice.description}
             </Text>
-            <Input
-              type="password"
-              placeholder="トークン"
-              value={tokenDraft}
-              onChange={(event) => setTokenDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') saveToken();
-              }}
-              autoFocus
-            />
-          </ModalBody>
-          <ModalFooter>
-            <Button
-              variant="ghost"
-              mr={3}
-              onClick={() => {
-                window.localStorage.removeItem(TOKEN_KEY);
-                setToken('');
-                setTokenDraft('');
-                tokenModal.onClose();
-              }}
-            >
-              クリア
-            </Button>
-            <Button colorScheme="purple" onClick={saveToken}>
-              保存
-            </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
-
-      <Modal isOpen={imageModal.isOpen} onClose={imageModal.onClose} size="xl">
-        <ModalOverlay />
-        <ModalContent bg="gray.800">
-          <ModalHeader>{editingImage ? `イメージ ${editingImage} を編集` : 'イメージを追加'}</ModalHeader>
-          <ModalCloseButton />
-          <ModalBody>
-            <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
-              <FormControl isRequired>
-                <FormLabel fontSize="sm">ID</FormLabel>
-                <Input
-                  id="image-id"
-                  placeholder="debian12"
-                  value={imageDraft.id}
-                  isDisabled={editingImage !== null}
-                  onChange={(event) => setImageDraft({ ...imageDraft, id: event.target.value })}
-                />
-              </FormControl>
-              <FormControl>
-                <FormLabel fontSize="sm">表示名</FormLabel>
-                <Input
-                  id="image-name"
-                  placeholder="Debian 12"
-                  value={imageDraft.name}
-                  onChange={(event) => setImageDraft({ ...imageDraft, name: event.target.value })}
-                />
-              </FormControl>
-              <FormControl isRequired gridColumn={{ md: 'span 2' }}>
-                <FormLabel fontSize="sm">qcow2 ファイルのパス</FormLabel>
-                <Input
-                  id="image-path"
-                  placeholder="/var/lib/libvirt/images/debian-12-genericcloud-amd64.qcow2"
-                  value={imageDraft.path}
-                  onChange={(event) => setImageDraft({ ...imageDraft, path: event.target.value })}
-                />
-                <FormHelperText>コントローラ（ホスト）から読める絶対パス。qcow2 のみ対応します。</FormHelperText>
-              </FormControl>
-              <FormControl isRequired>
-                <FormLabel fontSize="sm">OS ID（osinfo short-id）</FormLabel>
-                <Input
-                  id="image-osid"
-                  placeholder="debian12"
-                  value={imageDraft.osId}
-                  onChange={(event) => setImageDraft({ ...imageDraft, osId: event.target.value })}
-                />
-              </FormControl>
-              <FormControl>
-                <FormLabel fontSize="sm">アーキテクチャ</FormLabel>
-                <Select
-                  id="image-arch"
-                  value={imageDraft.arch}
-                  onChange={(event) => setImageDraft({ ...imageDraft, arch: event.target.value })}
-                >
-                  <option value="x86_64">x86_64</option>
-                  <option value="aarch64">aarch64</option>
-                </Select>
-              </FormControl>
-              <FormControl gridColumn={{ md: 'span 2' }}>
-                <FormLabel fontSize="sm">追加パッケージ（ライブラリ）</FormLabel>
-                <Input
-                  id="image-packages"
-                  placeholder="git, nodejs, jq"
-                  value={imageDraft.packages}
-                  onChange={(event) => setImageDraft({ ...imageDraft, packages: event.target.value })}
-                />
-                <FormHelperText>
-                  カンマ区切り。OS ごとにパッケージ名が異なる場合に指定します
-                  （例: Debian/Ubuntu は `libvirt-dev`、RHEL/Fedora は `libvirt-devel`、
-                  `libssl-dev` / `openssl-devel` など）。空欄なら
-                  `GAV_CLOUD_INIT_PACKAGES` の既定値（git, nodejs）を使います。
-                </FormHelperText>
-              </FormControl>
-            </SimpleGrid>
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="ghost" mr={3} onClick={imageModal.onClose}>
-              キャンセル
-            </Button>
-            <Button colorScheme="purple" onClick={saveImage} isLoading={busy === 'save-image'}>
-              保存
-            </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
-
-      <Modal isOpen={profileModal.isOpen} onClose={profileModal.onClose} size="xl">
-        <ModalOverlay />
-        <ModalContent bg="gray.800">
-          <ModalHeader>{editingProfile ? `ラベル設定 ${editingProfile} を編集` : 'ラベル設定を追加'}</ModalHeader>
-          <ModalCloseButton />
-          <ModalBody>
-            <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
-              <FormControl isRequired>
-                <FormLabel fontSize="sm">名前</FormLabel>
-                <Input
-                  id="profile-name"
-                  placeholder="ubuntu-standard"
-                  value={profileDraft.name}
-                  isDisabled={editingProfile !== null}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, name: event.target.value })}
-                />
-              </FormControl>
-              <FormControl isRequired>
-                <FormLabel fontSize="sm">イメージ</FormLabel>
-                <Select
-                  id="profile-image"
-                  value={profileDraft.imageId}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, imageId: event.target.value })}
-                >
-                  {images.map((image) => (
-                    <option key={image.id} value={image.id}>
-                      {image.id} — {image.name}
-                    </option>
-                  ))}
-                </Select>
-              </FormControl>
-              <FormControl isRequired gridColumn={{ md: 'span 2' }}>
-                <FormLabel fontSize="sm">Gitea ラベル</FormLabel>
-                <Input
-                  id="profile-labels"
-                  placeholder="ubuntu-24.04, linux"
-                  value={profileDraft.labels}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, labels: event.target.value })}
-                />
-                <FormHelperText>
-                  カンマ区切り。`ubuntu-24.04` は自動的に `ubuntu-24.04:host`（host モード）になります。
-                  `:docker://` は未対応です。
-                </FormHelperText>
-              </FormControl>
-              <FormControl>
-                <FormLabel fontSize="sm">vCPU</FormLabel>
-                <Input
-                  id="profile-vcpus"
-                  type="number"
-                  min={0}
-                  value={profileDraft.vcpus}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, vcpus: event.target.value })}
-                />
-                <FormHelperText>0 でイメージ（osinfo）の既定値</FormHelperText>
-              </FormControl>
-              <FormControl>
-                <FormLabel fontSize="sm">メモリ（MiB）</FormLabel>
-                <Input
-                  id="profile-memory"
-                  type="number"
-                  min={0}
-                  value={profileDraft.memoryMb}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, memoryMb: event.target.value })}
-                />
-                <FormHelperText>0 で osinfo の推奨値</FormHelperText>
-              </FormControl>
-              <FormControl>
-                <FormLabel fontSize="sm">ディスク（GiB）</FormLabel>
-                <Input
-                  id="profile-disk"
-                  type="number"
-                  min={0}
-                  value={profileDraft.diskGb}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, diskGb: event.target.value })}
-                />
-                <FormHelperText>0 で osinfo の推奨値</FormHelperText>
-              </FormControl>
-              <FormControl>
-                <FormLabel fontSize="sm">プールサイズ</FormLabel>
-                <Input
-                  id="profile-pool"
-                  type="number"
-                  min={0}
-                  value={profileDraft.poolSize}
-                  onChange={(event) => setProfileDraft({ ...profileDraft, poolSize: event.target.value })}
-                />
-                <FormHelperText>
-                  on-demand: 同時実行の上限 / pool: 維持する台数（0 は無制限・上限なし）
-                </FormHelperText>
-              </FormControl>
-            </SimpleGrid>
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="ghost" mr={3} onClick={profileModal.onClose}>
-              キャンセル
-            </Button>
-            <Button colorScheme="purple" onClick={saveProfile} isLoading={busy === 'save-profile'}>
-              保存
-            </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          ) : null}
+        </Box>
+      ) : null}
     </Box>
   );
 }

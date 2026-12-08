@@ -1,5 +1,5 @@
 // Package vm renders libvirt domain XML for runner VMs (using osinfo-go and
-// libvirt-go-xml) and wraps the libvirt-go domain lifecycle calls.
+// libvirtxml) and wraps the libvirt-go domain lifecycle calls.
 package vm
 
 import (
@@ -8,7 +8,7 @@ import (
 
 	"github.com/tuna2134/osinfo-go/domain"
 	"github.com/tuna2134/osinfo-go/osinfo"
-	"libvirt.org/libvirt-go-xml"
+	"libvirt.org/go/libvirtxml"
 )
 
 // Spec is everything needed to render one runner domain.

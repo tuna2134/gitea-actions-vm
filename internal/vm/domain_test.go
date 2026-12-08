@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/tuna2134/osinfo-go/osinfo"
-	"libvirt.org/libvirt-go-xml"
+	"libvirt.org/go/libvirtxml"
 )
 
 func testDB(t *testing.T) *osinfo.DB {

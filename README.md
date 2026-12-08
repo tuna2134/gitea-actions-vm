@@ -7,7 +7,7 @@ libvirt ベースのランナー VM コントローラです。
   （マシンタイプ・CPU・推奨メモリ/ディスク・virtio デバイスなど）を解決し、
 - [libvirt.org/go/libvirt](https://pkg.go.dev/libvirt.org/go/libvirt) で
   ストレージプール／ボリューム／ドメインを作成・起動・削除し、
-- [libvirt.org/libvirt-go-xml](https://pkg.go.dev/libvirt.org/libvirt-go-xml) で
+- [libvirt.org/go/libvirtxml](https://pkg.go.dev/libvirt.org/go/libvirtxml) で
   ドメイン XML を組み立てます。
 
 cloud-init の NoCloud シードは
@@ -68,7 +68,7 @@ cloud-init の NoCloud シードは
 - `osinfo-db`（`apt install osinfo-db` / `dnf install osinfo-db`、
   または osinfo-db の git checkout を `GAV_OSINFO_DB` で指定）
 - qcow2 の cloud image（Ubuntu / Debian など）
-- Go 1.22 以上（ビルドする場合）
+- Go 1.26 以上（ビルドする場合）
 
 ゲスト（cloud image 内）:
 
@@ -494,8 +494,8 @@ content fingerprint 付きの libvirt ボリュームとして一度だけアッ
 ## 管理 UI（Next.js + Chakra UI）
 
 `gitea-actions-vm serve` はプールコントローラと同時に、管理用の JSON API と
-Next.js の **static export**（`output: "export"`）を配信します。
-UI は [Chakra UI](https://chakra-ui.com/) で作られており、ビルド後は
+Next.js 16 の **static export**（`output: "export"`）を配信します。
+UI は [Chakra UI v3](https://chakra-ui.com/) で作られており、ビルド後は
 Node.js 不要で Go バイナリ（+ 静的ファイル）だけで動きます。
 
 ![管理 UI](docs/management-ui.png)
@@ -665,10 +665,9 @@ internal/ipam/          IPv4 レンジ、除外、MAC 導出
 internal/cloudinit/     meta-data / user-data / network-config の生成
 internal/seed/          go-diskfs による cidata ISO9660 の生成
 internal/storage/       libvirt ストレージプール／ボリューム操作、qcow2 ヘッダ解析
-internal/vm/            osinfo-go + libvirt-go-xml によるドメイン XML と libvirt 操作
+internal/vm/            osinfo-go + libvirtxml によるドメイン XML と libvirt 操作
 internal/pool/          状態管理、VM の作成・回収・補充
 internal/osdb/          osinfo-db の探索
-third_party/osinfo-go/  上流の go.mod の module path が `osinfo-go` のため vendored
 ```
 
 ```console
@@ -676,8 +675,6 @@ $ make test
 $ make vet
 $ GOOS=linux go build ./...
 ```
-
-`third_party/osinfo-go/VENDOR.md` に、vendor した理由と変更点を記載しています。
 
 ### 実 Gitea での検証
 

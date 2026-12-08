@@ -20,7 +20,7 @@ import (
 	"strings"
 
 	"libvirt.org/go/libvirt"
-	"libvirt.org/libvirt-go-xml"
+	"libvirt.org/go/libvirtxml"
 )
 
 // Manager wraps one libvirt storage pool.

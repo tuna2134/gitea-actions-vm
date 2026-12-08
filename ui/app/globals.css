@@ -3,6 +3,8 @@ body {
   margin: 0;
   padding: 0;
   min-height: 100%;
+  background: #171923;
+  color: #f7fafc;
 }
 
 * {
@@ -21,4 +23,20 @@ body {
 
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+
+/* Chakra UI v3's default (light) table recipe paints rows white.  The
+   dashboard is always dark, so force transparent table surfaces. */
+table,
+thead,
+tbody,
+tr,
+th,
+td {
+  background-color: transparent !important;
+}
+
+tbody tr:hover {
+  background-color: rgba(255, 255, 255, 0.04) !important;
 }
