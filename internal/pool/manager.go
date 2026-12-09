@@ -491,7 +491,7 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	if packages == nil {
 		packages = m.cfg.CloudInitPackages
 	}
-	files, err := m.seedFiles(name, uuid, net, address, mac, runner, packages, image.Installers, image.SetupScript)
+	files, err := m.seedFiles(name, uuid, net, address, mac, runner, packages, image.Installers, image.PreInstallScript, image.SetupScript)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -578,23 +578,24 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	return inst, nil
 }
 
-func (m *Manager) seedFiles(name, uuid string, net ProfileNetwork, address, mac string, runner *cloudinit.Runner, packages, installers []string, setupScript string) (map[string][]byte, error) {
+func (m *Manager) seedFiles(name, uuid string, net ProfileNetwork, address, mac string, runner *cloudinit.Runner, packages, installers []string, preInstallScript, setupScript string) (map[string][]byte, error) {
 	opts := &cloudinit.Options{
-		Hostname:      name,
-		InstanceID:    "gav-" + uuid,
-		SSHKeys:       m.cfg.SSHAuthorizedKeys,
-		MAC:           mac,
-		DHCP:          net.DHCP,
-		Address:       address,
-		Gateway:       net.Gateway,
-		DNS:           net.DNS,
-		MTU:           m.cfg.MTU,
-		RunnerSudo:    m.cfg.RunnerSudo,
-		DebugHold:     m.cfg.DebugHold,
-		Packages:      packages,
-		PackageUpdate: m.cfg.CloudInitPackageUpdate,
-		Installers:    installers,
-		SetupScript:   setupScript,
+		Hostname:         name,
+		InstanceID:       "gav-" + uuid,
+		SSHKeys:          m.cfg.SSHAuthorizedKeys,
+		MAC:              mac,
+		DHCP:             net.DHCP,
+		Address:          address,
+		Gateway:          net.Gateway,
+		DNS:              net.DNS,
+		MTU:              m.cfg.MTU,
+		RunnerSudo:       m.cfg.RunnerSudo,
+		DebugHold:        m.cfg.DebugHold,
+		Packages:         packages,
+		PackageUpdate:    m.cfg.CloudInitPackageUpdate,
+		Installers:       installers,
+		PreInstallScript: preInstallScript,
+		SetupScript:      setupScript,
 	}
 	if m.cfg.JobEnabled() {
 		opts.JobScript = m.cfg.JobScriptContent

@@ -102,12 +102,17 @@ gRPC（`GAV_GRPC_ADDR` / `GAV_GRPC_TOKEN`）で接続します。
 | アーキテクチャ | `x86_64` / `aarch64` |
 | 追加パッケージ | cloud-init で導入するパッケージ。OS ごとに名前が異なる場合に指定 |
 | Docker CE | 公式 `download.docker.com` リポジトリから Docker を導入 |
-| 追加セットアップ | runner 起動前に root で実行する任意のシェル |
+| パッケージ導入前 | git / nodejs 導入前に root で実行する任意のシェル |
+| 追加セットアップ | パッケージ導入後に root で実行する任意のシェル |
 
 URL の場合は `GAV_IMAGE_CACHE_DIR`（既定 `<GAV_STATE_DIR>/images`）に保存し、
 qcow2 を検証してからカタログにローカルパスを記録します。同じ URL は再ダウンロード
 しません。ダウンロードはコントローラ側で行われるため、信頼できる URL のみ登録して
 ください（上限 20 GiB）。
+
+git / nodejs の導入前に apt ミラーやプロキシを設定したい場合は
+「パッケージ導入前スクリプト」を使います。cloud-init の `bootcmd` として
+パッケージ導入より先に実行されます。
 
 Docker を使う場合は「Docker CE を公式リポジトリからインストールする」を
 チェックします。Debian/Ubuntu の cloud image が対象です。追加のツールは

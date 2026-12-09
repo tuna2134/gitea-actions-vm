@@ -69,7 +69,11 @@ type Options struct {
 	PackageUpdate bool
 	// Installers are official third-party installers (currently docker).
 	Installers []string
-	// SetupScript is an optional root shell snippet run before bootstrap.
+	// PreInstallScript runs in cloud-init's bootcmd, before packages are
+	// installed.  It is intended for apt mirror/repository configuration.
+	PreInstallScript string
+	// SetupScript is an optional root shell snippet run after packages and
+	// before bootstrap.
 	SetupScript string
 
 	// JobScript is run inside the guest as the runner user instead of a
@@ -188,6 +192,9 @@ func (o *Options) UserData() ([]byte, error) {
 		PackageUpdate:     o.PackageUpdate,
 		Packages:          o.Packages,
 		SSHAuthorizedKeys: o.SSHKeys,
+	}
+	if strings.TrimSpace(o.PreInstallScript) != "" {
+		cc.BootCmd = append(cc.BootCmd, o.PreInstallScript)
 	}
 	// root already exists in the cloud image.  Creating it through cloud-init
 	// would change /root and root's SSH policy, so only create a non-root
@@ -435,6 +442,7 @@ type cloudConfig struct {
 	Users             []cloudUser `yaml:"users,omitempty"`
 	WriteFiles        []writeFile `yaml:"write_files,omitempty"`
 	RunCmd            []string    `yaml:"runcmd,omitempty"`
+	BootCmd           []string    `yaml:"bootcmd,omitempty"`
 }
 
 type cloudUser struct {

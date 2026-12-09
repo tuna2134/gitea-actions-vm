@@ -38,6 +38,7 @@ type Image = {
   arch: string;
   packages: string[];
   installers?: string[];
+  preInstallScript?: string;
   setupScript?: string;
 };
 
@@ -135,6 +136,7 @@ type ImageDraft = {
   arch: string;
   packages: string;
   docker: boolean;
+  preInstallScript: string;
   setupScript: string;
 };
 
@@ -169,6 +171,7 @@ const emptyImageDraft = (): ImageDraft => ({
   arch: 'x86_64',
   packages: '',
   docker: false,
+  preInstallScript: '',
   setupScript: '',
 });
 
@@ -540,6 +543,7 @@ export default function Page() {
       arch: image.arch || 'x86_64',
       packages: (image.packages ?? []).join(', '),
       docker: (image.installers ?? []).includes('docker'),
+      preInstallScript: image.preInstallScript ?? '',
       setupScript: image.setupScript ?? '',
     });
     setImageOpen(true);
@@ -572,6 +576,9 @@ export default function Page() {
             arch: imageDraft.arch,
             ...(packages.length ? { packages } : {}),
             installers: imageDraft.docker ? ['docker'] : [],
+            ...(imageDraft.preInstallScript.trim()
+              ? { preInstallScript: imageDraft.preInstallScript.trim() }
+              : {}),
             ...(imageDraft.setupScript.trim() ? { setupScript: imageDraft.setupScript.trim() } : {}),
           }),
         }),
@@ -1271,6 +1278,9 @@ export default function Page() {
                               {(image.installers ?? []).includes('docker') && (
                                 <Badge colorPalette="blue" variant="subtle">Docker</Badge>
                               )}
+                              {image.preInstallScript ? (
+                                <Badge colorPalette="orange" variant="subtle">pre</Badge>
+                              ) : null}
                               {image.setupScript ? (
                                 <Badge colorPalette="purple" variant="subtle">setup</Badge>
                               ) : null}
@@ -1564,6 +1574,23 @@ export default function Page() {
                   </NativeSelect.Root>
                 </Field.Root>
                 <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>パッケージ導入前スクリプト（任意・root 実行）</FieldLabel>
+                  <Textarea
+                    id="image-pre-install-script"
+                    placeholder={'# 例: apt ミラーやプロキシを設定\n# git / nodejs の導入より前に実行されます'}
+                    value={imageDraft.preInstallScript}
+                    onChange={(event) => setImageDraft({ ...imageDraft, preInstallScript: event.target.value })}
+                    rows={3}
+                    fontFamily="mono"
+                    fontSize="sm"
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    cloud-init の bootcmd として、git / nodejs などのパッケージ導入前に
+                    root で実行されます。apt ミラー、プロキシ、追加リポジトリの設定向けです。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
                   <FieldLabel>追加パッケージ（ライブラリ）</FieldLabel>
                   <Input style={inputInline}
                     id="image-packages"
@@ -1601,7 +1628,7 @@ export default function Page() {
                   </Field.HelperText>
                 </Field.Root>
                 <Field.Root gridColumn={{ md: 'span 2' }}>
-                  <FieldLabel>追加セットアップスクリプト（任意・root 実行）</FieldLabel>
+                  <FieldLabel>パッケージ導入後セットアップ（任意・root 実行）</FieldLabel>
                   <Textarea
                     id="image-setup-script"
                     placeholder={'apt-get install -y jq\n# 例: curl -fsSL https://example.com/setup.sh | sh'}
@@ -1613,9 +1640,9 @@ export default function Page() {
                     {...inputStyle}
                   />
                   <Field.HelperText color={faint} fontSize="xs">
-                    cloud-init の runcmd として runner 起動前に root で実行されます。
-                    信頼できる内容だけを入力してください。Docker 公式導入の後、
-                    ランナー登録の前に実行されます。
+                    cloud-init の runcmd として、パッケージ導入と Docker 導入の後、
+                    ランナー登録の前に root で実行されます。信頼できる内容だけを
+                    入力してください。
                   </Field.HelperText>
                 </Field.Root>
               </SimpleGrid>

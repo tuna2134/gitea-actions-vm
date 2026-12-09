@@ -66,8 +66,11 @@ type Image struct {
 	// Installers are official third-party installers run during cloud-init.
 	// Currently "docker" installs Docker CE from download.docker.com.
 	Installers []string `json:"installers,omitempty"`
-	// SetupScript is an optional root shell snippet run before the runner
-	// starts.  It is image-specific and intentionally unrestricted.
+	// PreInstallScript runs as root before cloud-init installs Packages.
+	// It is useful for configuring apt mirrors or adding repositories.
+	PreInstallScript string `json:"preInstallScript,omitempty"`
+	// SetupScript is an optional root shell snippet run after packages and
+	// before the runner starts.  It is image-specific and unrestricted.
 	SetupScript string `json:"setupScript,omitempty"`
 }
 
@@ -305,6 +308,10 @@ func (c *Catalog) Validate() error {
 			return fmt.Errorf("image %q: %w", image.ID, err)
 		}
 		image.Installers = installers
+		image.PreInstallScript = strings.TrimSpace(image.PreInstallScript)
+		if len(image.PreInstallScript) > 64<<10 {
+			return fmt.Errorf("image %q: preInstallScript is too large", image.ID)
+		}
 		image.SetupScript = strings.TrimSpace(image.SetupScript)
 		if len(image.SetupScript) > 64<<10 {
 			return fmt.Errorf("image %q: setupScript is too large", image.ID)

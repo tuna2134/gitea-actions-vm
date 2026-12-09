@@ -479,7 +479,8 @@ cloud image と **Gitea ラベルごとのリソース** を管理できます�
 | Arch | `x86_64` | `x86_64` / `aarch64` |
 | 追加パッケージ | `git, nodejs, jq` | cloud-init が導入するパッケージ。OS ごとに名前が異なる場合に指定。空欄なら `GAV_CLOUD_INIT_PACKAGES` の既定値 |
 | 公式インストーラ | Docker | Docker CE を `download.docker.com` の公式 apt リポジトリから導入 |
-| 追加セットアップ | （任意） | runner 起動前に root で実行するシェルスクリプト |
+| パッケージ導入前 | （任意） | git / nodejs 導入前に root で実行するシェル（apt ミラー等） |
+| 追加セットアップ | （任意） | パッケージ導入後に root で実行するシェル |
 
 ![イメージ管理](docs/management-ui-images.png)
 
@@ -509,6 +510,10 @@ cloud-init が Debian/Ubuntu の公式 Docker apt リポジトリを追加し、
 追加のツールは「追加セットアップスクリプト」に root 実行のシェルとして書けます。
 Docker 公式導入の後、ランナー登録の前に実行されます。信頼できる内容だけを
 入力してください。
+
+git / nodejs の導入**前**に処理したい場合（apt ミラー、プロキシ、追加リポジトリの
+設定など）は「パッケージ導入前スクリプト」を使います。これは cloud-init の
+`bootcmd` として、パッケージ導入モジュールより先に root で実行されます。
 （エアギャップ環境ではイメージに同梱し、空欄 + `GAV_CLOUD_INIT_PACKAGES=` にしてください）。
 
 ### プロファイル（ラベル設定）

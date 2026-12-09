@@ -459,3 +459,27 @@ func TestDockerInstallerAndSetupScript(t *testing.T) {
 		t.Fatal("root runner should not be added to the docker group")
 	}
 }
+
+func TestPreInstallScriptUsesBootcmd(t *testing.T) {
+	opts := testOptions()
+	opts.PreInstallScript = "echo pre-install"
+	opts.SetupScript = "echo post-install"
+	data, err := opts.UserData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := parseCloudConfig(t, data)
+	boot, ok := cc["bootcmd"].([]any)
+	if !ok || len(boot) != 1 || boot[0] != "echo pre-install" {
+		t.Fatalf("bootcmd = %v", cc["bootcmd"])
+	}
+	run, ok := cc["runcmd"].([]any)
+	if !ok {
+		t.Fatalf("runcmd = %v", cc["runcmd"])
+	}
+	for _, raw := range run {
+		if raw == "echo pre-install" {
+			t.Fatal("pre-install script must not be in runcmd")
+		}
+	}
+}
