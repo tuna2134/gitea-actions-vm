@@ -32,6 +32,7 @@ type Image = {
   id: string;
   name: string;
   path: string;
+  url: string;
   osId: string;
   arch: string;
   packages: string[];
@@ -87,6 +88,8 @@ type Overview = {
     ephemeral: boolean;
     sudo: boolean;
     jobScript: boolean;
+    webhookConfigured: boolean;
+    webhookUrl: string;
   };
   storage: { pool: string; dir: string };
   controller: { reconcileInterval: string; maxLifetime: string; shutdownGrace: string };
@@ -124,6 +127,7 @@ type ImageDraft = {
   id: string;
   name: string;
   path: string;
+  url: string;
   osId: string;
   arch: string;
   packages: string;
@@ -155,6 +159,7 @@ const emptyImageDraft = (): ImageDraft => ({
   id: '',
   name: '',
   path: '',
+  url: '',
   osId: '',
   arch: 'x86_64',
   packages: '',
@@ -346,7 +351,7 @@ export default function Page() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [selectedProfile, setSelectedProfile] = useState('');
   const [settingsDraft, setSettingsDraft] = useState({ mode: 'on-demand', maxVms: '10' });
-  const [webhookURL, setWebhookURL] = useState('');
+  const [giteaDraft, setGiteaDraft] = useState({ url: '', registrationToken: '', webhookSecret: '' });
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const [tokenOpen, setTokenOpen] = useState(false);
@@ -364,10 +369,6 @@ export default function Page() {
       setToken(saved);
       setTokenDraft(saved);
     }
-  }, []);
-
-  useEffect(() => {
-    setWebhookURL(`${window.location.origin}/api/v1/gitea/webhook`);
   }, []);
 
   useEffect(() => {
@@ -420,8 +421,9 @@ export default function Page() {
   useEffect(() => {
     if (overview) {
       setSettingsDraft({ mode: overview.mode, maxVms: String(overview.maxVms) });
+      setGiteaDraft((current) => ({ ...current, url: overview.gitea.url }));
     }
-  }, [overview?.mode, overview?.maxVms]);
+  }, [overview?.mode, overview?.maxVms, overview?.gitea.url]);
 
   const saveToken = () => {
     const value = tokenDraft.trim();
@@ -446,6 +448,22 @@ export default function Page() {
           body: JSON.stringify({ mode: settingsDraft.mode, maxVms }),
         }),
       'スケジューリング設定を保存しました',
+    );
+  };
+
+  const saveGitea = () => {
+    const body: Record<string, string> = { url: giteaDraft.url.trim() };
+    if (giteaDraft.registrationToken.trim()) {
+      body.registrationToken = giteaDraft.registrationToken.trim();
+    }
+    if (giteaDraft.webhookSecret.trim()) {
+      body.webhookSecret = giteaDraft.webhookSecret.trim();
+    }
+    void runAction(
+      'save-gitea',
+      () => apiFetch('/api/v1/gitea', token, { method: 'PUT', body: JSON.stringify(body) }),
+      'Gitea 連携設定を保存しました',
+      () => setGiteaDraft((current) => ({ ...current, registrationToken: '', webhookSecret: '' })),
     );
   };
 
@@ -496,6 +514,7 @@ export default function Page() {
       id: image.id,
       name: image.name,
       path: image.path,
+      url: image.url ?? '',
       osId: image.osId,
       arch: image.arch || 'x86_64',
       packages: (image.packages ?? []).join(', '),
@@ -506,9 +525,10 @@ export default function Page() {
   const saveImage = () => {
     const id = imageDraft.id.trim();
     const path = imageDraft.path.trim();
+    const url = imageDraft.url.trim();
     const osId = imageDraft.osId.trim();
-    if (!id || !path || !osId) {
-      notify('ID・パス・OS ID は必須です', 'warning');
+    if (!id || (!path && !url) || !osId) {
+      notify('ID・OS ID・パスまたは URL は必須です', 'warning');
       return;
     }
     const packages = imageDraft.packages
@@ -524,6 +544,7 @@ export default function Page() {
             id,
             name: imageDraft.name.trim() || id,
             path,
+            url,
             osId,
             arch: imageDraft.arch,
             ...(packages.length ? { packages } : {}),
@@ -875,11 +896,16 @@ export default function Page() {
                     </Field.Root>
                     <Field.Root>
                       <FieldLabel>Gitea Webhook URL</FieldLabel>
-                      <Input style={inputInline} readOnly value={webhookURL} {...inputStyle} />
+                      <Input
+                        style={inputInline}
+                        readOnly
+                        value={overview.gitea.webhookUrl || '（GAV_WEBHOOK_ADDR 未設定）'}
+                        {...inputStyle}
+                      />
                       <Field.HelperText color={faint} fontSize="xs">
-                        {overview.webhookConfigured
+                        {overview.gitea.webhookConfigured
                           ? '署名シークレット設定済み（workflow_job）'
-                          : 'GAV_GITEA_WEBHOOK_SECRET が未設定です（署名検証なし）'}
+                          : 'Webhook シークレットが未設定です'}
                       </Field.HelperText>
                     </Field.Root>
                   </SimpleGrid>
@@ -892,6 +918,90 @@ export default function Page() {
                       loadingText="保存中"
                     >
                       設定を保存
+                    </Button>
+                  </Flex>
+                </Panel>
+              </Box>
+
+              <Box mt={6} id="gitea-settings">
+                <Panel>
+                  <Flex justify="space-between" align="center" wrap="wrap" gap={3}>
+                    <Box>
+                      <Heading size="md">Gitea 連携</Heading>
+                      <Text fontSize="sm" color={muted} mt={1}>
+                        Gitea の URL とランナー登録トークン、webhook シークレットを設定します。
+                        トークン・シークレットは空欄なら既存値を維持します。
+                      </Text>
+                    </Box>
+                    <HStack gap={2}>
+                      <Badge colorPalette={overview.gitea.configured ? 'green' : 'orange'} variant="subtle">
+                        {overview.gitea.configured ? '接続設定済み' : '未設定'}
+                      </Badge>
+                      <Badge colorPalette={overview.gitea.webhookConfigured ? 'green' : 'orange'} variant="subtle">
+                        {overview.gitea.webhookConfigured ? 'webhook 署名設定済み' : 'webhook 未設定'}
+                      </Badge>
+                    </HStack>
+                  </Flex>
+                  <SimpleGrid columns={{ base: 1, md: 2 }} gap={4} mt={4}>
+                    <Field.Root>
+                      <FieldLabel>Gitea URL</FieldLabel>
+                      <Input
+                        style={inputInline}
+                        id="gitea-url"
+                        placeholder="https://gitea.example.com"
+                        value={giteaDraft.url}
+                        onChange={(event) => setGiteaDraft({ ...giteaDraft, url: event.target.value })}
+                        {...inputStyle}
+                      />
+                    </Field.Root>
+                    <Field.Root>
+                      <FieldLabel>Webhook URL（Gitea に登録）</FieldLabel>
+                      <Input
+                        style={inputInline}
+                        readOnly
+                        value={overview.gitea.webhookUrl || '（GAV_WEBHOOK_ADDR 未設定）'}
+                        {...inputStyle}
+                      />
+                      <Field.HelperText color={faint} fontSize="xs">
+                        イベント: Workflow Job / Content-Type: application/json
+                      </Field.HelperText>
+                    </Field.Root>
+                    <Field.Root>
+                      <FieldLabel>ランナー登録トークン</FieldLabel>
+                      <Input
+                        style={inputInline}
+                        id="gitea-token"
+                        type="password"
+                        placeholder={overview.gitea.configured ? '設定済み（変更する場合のみ入力）' : '登録トークン'}
+                        value={giteaDraft.registrationToken}
+                        onChange={(event) => setGiteaDraft({ ...giteaDraft, registrationToken: event.target.value })}
+                        {...inputStyle}
+                      />
+                    </Field.Root>
+                    <Field.Root>
+                      <FieldLabel>Webhook シークレット</FieldLabel>
+                      <Input
+                        style={inputInline}
+                        id="gitea-webhook-secret"
+                        type="password"
+                        placeholder={
+                          overview.gitea.webhookConfigured ? '設定済み（変更する場合のみ入力）' : 'ランダムな文字列'
+                        }
+                        value={giteaDraft.webhookSecret}
+                        onChange={(event) => setGiteaDraft({ ...giteaDraft, webhookSecret: event.target.value })}
+                        {...inputStyle}
+                      />
+                    </Field.Root>
+                  </SimpleGrid>
+                  <Flex justify="flex-end" mt={4}>
+                    <Button
+                      size="sm"
+                      colorPalette="purple"
+                      onClick={saveGitea}
+                      loading={busy === 'save-gitea'}
+                      loadingText="保存中"
+                    >
+                      Gitea 設定を保存
                     </Button>
                   </Flex>
                 </Panel>
@@ -1121,7 +1231,12 @@ export default function Page() {
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">{image.name}</Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
-                            <Mono>{image.path}</Mono>
+                            <Mono>{image.path || '（ダウンロード待ち）'}</Mono>
+                            {image.url ? (
+                              <Text fontSize="xs" color={faint} wordBreak="break-all">
+                                URL: {image.url}
+                              </Text>
+                            ) : null}
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
                             {image.osId} / {image.arch}
@@ -1368,8 +1483,23 @@ export default function Page() {
                     {...inputStyle}
                   />
                 </Field.Root>
-                <Field.Root required gridColumn={{ md: 'span 2' }}>
-                  <FieldLabel>qcow2 ファイルのパス</FieldLabel>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>qcow2 URL（任意）</FieldLabel>
+                  <Input
+                    style={inputInline}
+                    id="image-url"
+                    placeholder="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+                    value={imageDraft.url}
+                    onChange={(event) => setImageDraft({ ...imageDraft, url: event.target.value })}
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    URL を指定するとコントローラがダウンロードしてキャッシュします
+                    （`GAV_IMAGE_CACHE_DIR`、既定 `GAV_STATE_DIR/images`）。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>qcow2 ファイルのパス（URL 指定時は空欄可）</FieldLabel>
                   <Input style={inputInline}
                     id="image-path"
                     placeholder="/var/lib/libvirt/images/debian-12-genericcloud-amd64.qcow2"
@@ -1378,7 +1508,8 @@ export default function Page() {
                     {...inputStyle}
                   />
                   <Field.HelperText color={faint} fontSize="xs">
-                    コントローラ（ホスト）から読める絶対パス。qcow2 のみ対応します。
+                    URL を指定した場合は空欄にできます。パスを指定する場合は
+                    コントローラ（ホスト）から読める絶対パスにしてください。
                   </Field.HelperText>
                 </Field.Root>
                 <Field.Root required>

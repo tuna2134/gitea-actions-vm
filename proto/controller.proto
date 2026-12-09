@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package gav.controller.v1;
+
+option go_package = "gitea-actions-vm/internal/controllerpb";
+
+// Controller is the single owner of runner state.  The management API and
+// CLI are clients; payloads are JSON documents to keep the REST and gRPC
+// representations identical.
+service Controller {
+  rpc GetSnapshot(Empty) returns (Snapshot);
+  rpc CreateInstance(CreateInstanceRequest) returns (CreateInstanceResponse);
+  rpc DestroyInstance(NameRequest) returns (Snapshot);
+  rpc Reconcile(Empty) returns (Snapshot);
+  rpc UpsertImage(JSONRequest) returns (Snapshot);
+  rpc DeleteImage(NameRequest) returns (Snapshot);
+  rpc UpsertProfile(JSONRequest) returns (Snapshot);
+  rpc DeleteProfile(NameRequest) returns (Snapshot);
+  rpc UpdateSettings(JSONRequest) returns (Snapshot);
+  rpc UpdateGitea(JSONRequest) returns (Snapshot);
+  rpc ValidateProfile(JSONRequest) returns (Empty);
+}
+
+message Empty {}
+
+message JSONRequest {
+  bytes json = 1;
+}
+
+message NameRequest {
+  string name = 1;
+}
+
+message CreateInstanceRequest {
+  string profile = 1;
+}
+
+message Snapshot {
+  bytes json = 1;
+}
+
+message CreateInstanceResponse {
+  bytes snapshot = 1;
+  bytes instance = 2;
+}

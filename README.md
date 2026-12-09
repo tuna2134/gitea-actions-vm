@@ -107,13 +107,16 @@ export GAV_STATE_DIR=/var/lib/gitea-actions-vm
 export GAV_STORAGE_POOL=gitea-actions-vm
 export GAV_STORAGE_DIR=/var/lib/libvirt/images/gitea-actions-vm
 
-export GAV_GITEA_URL=https://gitea.example.com
-export GAV_RUNNER_REGISTRATION_TOKEN='<Gitea の登録トークン>'
-export GAV_GITEA_WEBHOOK_SECRET='<ランダムな文字列>'
+# Gitea の URL・登録トークン・webhook シークレットは起動後に
+# 「概要」→「Gitea 連携」で設定できます（環境変数はフォールバック）。
+# export GAV_GITEA_URL=https://gitea.example.com
+# export GAV_RUNNER_REGISTRATION_TOKEN='<Gitea の登録トークン>'
+# export GAV_GITEA_WEBHOOK_SECRET='<ランダムな文字列>'
 
-# 任意: GAV_HTTP_TOKEN / GAV_NETWORK / GAV_OSINFO_DB など
+# 任意: GAV_HTTP_TOKEN / GAV_NETWORK / GAV_OSINFO_DB / GAV_WEBHOOK_ADDR など
 gitea-actions-vm doctor
-gitea-actions-vm serve        # http://127.0.0.1:8080
+gitea-actions-vm run          # ターミナル1: controller（bbolt / gRPC / webhook）
+gitea-actions-vm serve        # ターミナル2: 管理 UI/API（http://127.0.0.1:8080）
 ```
 
 ブラウザで管理画面を開き、次の順に設定します。
@@ -127,7 +130,8 @@ gitea-actions-vm serve        # http://127.0.0.1:8080
    - ブリッジ: 使うホストブリッジ（例 `br0`）。libvirt ネットワークなら空欄
    - IP CIDR / レンジ / ゲートウェイ: そのブリッジのセグメント
    - または「DHCP を使う」を有効化
-3. Gitea に `workflow_job` webhook を登録（[Gitea webhook の設定](#gitea-webhook-の設定オンデマンドモード)）
+3. 「概要」→「Gitea 連携」で URL・登録トークン・webhook シークレットを設定
+4. Gitea に `workflow_job` webhook を登録（[Gitea webhook の設定](#gitea-webhook-の設定オンデマンドモード)）
 
 以降は `runs-on` をプロファイルのラベルに合わせて push するだけです。
 VM はジョブが queued になるまで起動しません。
@@ -202,12 +206,32 @@ gitea-actions-vm run
 > あります。`virsh net-edit default` で DHCP 範囲を狭めるか、`GAV_IP_RANGE` を
 > DHCP 範囲外にしてください（ブリッジ利用時は DHCP サーバの有無に合わせてください）。
 
+## アーキテクチャ
+
+```
+MGMT UI (browser)
+    │ HTTP
+    ▼
+gitea-actions-vm serve (8080)  ── gRPC ──▶  gitea-actions-vm run
+   管理 API / static UI                     controller
+                                              ├─ bbolt (controller.db)
+                                              ├─ webhook listener (8081)
+                                              └─ libvirt / VM lifecycle
+```
+
+- `run` が唯一の状態所有者です。カタログ・Gitea 設定・VM 状態・待機キューは
+  bbolt の `controller.db` に保存します。
+- `serve` は DB を開かず、gRPC クライアントとして管理 API/UI を提供します。
+- CLI の `list` / `create` / `destroy` / `render` も gRPC 経由です。
+- webhook は controller が専用ポート（既定 8081）で受けます。管理 API は受けません。
+
 ## 動作の流れ
 
 ### オンデマンドモード（既定: `GAV_POOL_MODE=on-demand`）
 
 1. Gitea でジョブが queued になると、`workflow_job` webhook が
-   `POST /api/v1/gitea/webhook` に届きます（HMAC 署名を検証）。
+   コントローラの webhook リスナー（既定 `127.0.0.1:8081`、`POST /webhook`）に
+   届きます（HMAC 署名を検証）。
 2. ジョブのラベルに一致するプロファイルを選び、保留キューに入れます。
 3. 最大 VM 数（`maxVms`）とプロファイルの同時実行上限（`poolSize`、0 は無制限）
    の範囲で VM を作成し、状態に `jobId` / `runId` / リポジトリを記録します。
@@ -226,7 +250,7 @@ VM はジョブが来るまで 1 台も起動しません。ラベルごとの�
 
 ![待機キュー](docs/management-ui-queue.png)
 
-- キューは `<GAV_STATE_DIR>/state.json` の `pending` に永続化され、
+- キューは controller の bbolt（`controller.db`）に永続化され、
   コントローラを再起動しても保持されます。
 - 状態に `jobId` を記録するため、再起動後も実行中 VM とキューの重複は発生しません。
 - `completed` webhook でキューからも削除されます。
@@ -285,8 +309,10 @@ Gitea 接続設定だけです。以下の表の初期カタログ用変数は�
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `GAV_LIBVIRT_URI` | `qemu:///system` | libvirt 接続 URI |
-| `GAV_STATE_DIR` | `/var/lib/gitea-actions-vm` | 状態 JSON の保存先（サービスユーザーが書き込み可能であること） |
-| `GAV_CATALOG_FILE` | `<GAV_STATE_DIR>/catalog.json` | イメージ／プロファイル定義の保存先 |
+| `GAV_STATE_DIR` | `/var/lib/gitea-actions-vm` | controller の状態・DB・イメージキャッシュの保存先 |
+| `GAV_DB_FILE` | `<GAV_STATE_DIR>/controller.db` | controller が所有する bbolt データベース |
+| `GAV_CATALOG_FILE` | `<GAV_STATE_DIR>/catalog.json` | 旧 JSON カタログ。bbolt が空のとき一度だけインポート |
+| `GAV_IMAGE_CACHE_DIR` | `<GAV_STATE_DIR>/images` | URL から取得した cloud image のキャッシュ先 |
 | `GAV_STORAGE_POOL` | `gitea-actions-vm` | 使用する libvirt ストレージプール名。無ければ dir プールとして作成 |
 | `GAV_STORAGE_DIR` | `/var/lib/libvirt/images/gitea-actions-vm` | プールのターゲットディレクトリ |
 | `GAV_DOMAIN_PREFIX` | `gav` | ドメイン名の接頭辞（`gav-xxxxxxxx`） |
@@ -335,9 +361,9 @@ MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `GAV_GITEA_URL` | （空） | Gitea の URL。設定すると VM 内でランナーを起動 |
-| `GAV_GITEA_WEBHOOK_SECRET` | （空） | `workflow_job` webhook の HMAC-SHA256 シークレット。空だと署名検証なし |
-| `GAV_RUNNER_REGISTRATION_TOKEN` | （空） | 登録トークン。`GITEA_RUNNER_REGISTRATION_TOKEN` も可 |
+| `GAV_GITEA_URL` | （空） | Gitea URL のフォールバック。UI の「Gitea 連携」が優先 |
+| `GAV_GITEA_WEBHOOK_SECRET` | （空） | webhook 署名シークレットのフォールバック。UI 設定が優先 |
+| `GAV_RUNNER_REGISTRATION_TOKEN` | （空） | 登録トークンのフォールバック。UI 設定が優先。`GITEA_RUNNER_REGISTRATION_TOKEN` も可 |
 | `GAV_RUNNER_LABELS` | （空） | 初期 `default` プロファイルのラベルのみ。UI 使用時は不要 |
 | `GAV_RUNNER_VERSION` | `5.2.0` | gitea-runner のバージョン（ダウンロード URL に使用） |
 | `GAV_RUNNER_DOWNLOAD_URL` | 自動生成 | バイナリの URL を明示指定 |
@@ -375,15 +401,15 @@ MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 
 ## コマンド
 
 ```console
-$ gitea-actions-vm run              # プールを維持（常駐）
-$ gitea-actions-vm serve            # コントローラ + 管理 API/UI（http://127.0.0.1:8080）
+$ gitea-actions-vm run              # controller（bbolt/gRPC/webhook）を常駐
+$ gitea-actions-vm serve            # 管理 API/UI（http://127.0.0.1:8080）。run が必要
 $ gitea-actions-vm run --once       # 1 回だけ reconcile して終了（VM は残る）
-$ gitea-actions-vm create --wait    # 1 台作成し、SSH が開くまで待つ
+$ gitea-actions-vm create --wait    # controller に 1 台作成させる（要 run）
 $ gitea-actions-vm create --profile large   # プロファイルを指定して作成
-$ gitea-actions-vm list             # 管理下の VM 一覧（--json も可）
+$ gitea-actions-vm list             # controller から VM 一覧を取得（--json も可）
 $ gitea-actions-vm destroy <name>   # 1 台削除（--all で全台）
-$ gitea-actions-vm render           # libvirt に触れず XML/cloud-init を表示
-$ gitea-actions-vm doctor           # 環境診断
+$ gitea-actions-vm render           # controller のカタログから XML/cloud-init を表示
+$ gitea-actions-vm doctor           # 環境診断（controller 停止中に実行）
 $ gitea-actions-vm env              # 実効設定（トークンはマスク）
 ```
 
@@ -398,10 +424,10 @@ Webhook に以下を登録してください。
 
 | 項目 | 値 |
 | --- | --- |
-| Target URL | `http://<gitea-actions-vm のアドレス>:8080/api/v1/gitea/webhook` |
+| Target URL | `http://<gitea-actions-vm のアドレス>:8081/webhook`（UI の「Gitea 連携」に表示） |
 | HTTP Method | `POST` |
 | POST Content Type | `application/json` |
-| Secret | `GAV_GITEA_WEBHOOK_SECRET` と同じ値 |
+| Secret | UI の「Webhook シークレット」と同じ値 |
 | Trigger On | `Workflow Job`（`workflow_job`） |
 
 Gitea の Webhook 設定で「Workflow Job」イベントを有効にしてください。
@@ -416,7 +442,14 @@ Gitea の Webhook 設定で「Workflow Job」イベントを有効にしてく�
 `[webhook] ALLOWED_HOST_LIST` にそのアドレスを追加する必要があります
 （Gitea の SSRF 保護）。
 
-UI の「概要」→「スケジューリング」に Webhook URL と署名設定の有無が表示されます。
+webhook は管理 API ではなく **controller（`gitea-actions-vm run`）** が
+専用ポートで待ち受けます。`serve` は webhook を受けません。
+待ち受け先は `GAV_WEBHOOK_ADDR`（既定 `127.0.0.1:8081`）、UI に出す公開 URL は
+`GAV_WEBHOOK_URL` で上書きできます。
+
+UI の「概要」→「Gitea 連携」に Webhook URL と設定状態が表示されます。
+
+![Gitea 連携](docs/management-ui-gitea.png)
 
 ![スケジューリング設定](docs/management-ui-settings.png)
 
@@ -433,7 +466,8 @@ cloud image と **Gitea ラベルごとのリソース** を管理できます�
 | --- | --- | --- |
 | ID | `debian12` | プロファイルから参照する識別子 |
 | 表示名 | `Debian 12` | 一覧表示用 |
-| パス | `/var/lib/libvirt/images/debian-12.qcow2` | ホスト上の絶対パス。qcow2 のみ |
+| パス | `/var/lib/libvirt/images/debian-12.qcow2` | ホスト上の絶対パス。URL 指定時は空欄可 |
+| URL | `https://cloud-images.ubuntu.com/.../noble.img` | 指定するとコントローラがダウンロードしてキャッシュ |
 | OS ID | `debian12` | osinfo-db の short-id（マシンタイプ・推奨値・virtio デバイスに使用） |
 | Arch | `x86_64` | `x86_64` / `aarch64` |
 | 追加パッケージ | `git, nodejs, jq` | cloud-init が導入するパッケージ。OS ごとに名前が異なる場合に指定。空欄なら `GAV_CLOUD_INIT_PACKAGES` の既定値 |
@@ -442,6 +476,13 @@ cloud image と **Gitea ラベルごとのリソース** を管理できます�
 
 追加時にコントローラがパスを読み、qcow2 ヘッダを検証します。base image は
 content fingerprint 付きの libvirt ボリュームとして一度だけアップロードされます。
+
+`URL` を指定した場合は、コントローラが `GAV_IMAGE_CACHE_DIR`
+（既定 `<GAV_STATE_DIR>/images`）へダウンロードし、検証後にそのローカルパスを
+カタログへ保存します。同じ URL はキャッシュを再利用します。URL のファイルが
+消えた場合は次回 `Prepare` / VM 作成時に再ダウンロードします。
+ダウンロードはコントローラ側で行われるため、信頼できる URL のみ登録してください
+（上限 20 GiB）。
 
 `追加パッケージ` は OS ごとに名前が異なるライブラリ（`git`・`nodejs`・
 ディストリ固有の `-dev` パッケージなど）をイメージ単位で指定するためのものです。
@@ -475,9 +516,29 @@ IP を静的に払い出しません。
 ラベルを分ければ「小型ラベルは 1 vCPU / 1 GiB」「大型ラベルは 4 vCPU / 8 GiB」の
 ように、同じ Gitea インスタンスで複数のランナークラスを運用できます。
 
+### 設定の保持
+
+すべての UI 設定は controller が `<GAV_STATE_DIR>` 配下の **bbolt** に保存し、
+再起動後も維持されます。
+
+| ファイル | 内容 |
+| --- | --- |
+| `<GAV_DB_FILE>`（既定 `<state>/controller.db`） | イメージ、プロファイル、Gitea 連携、モード、最大 VM 数、VM 一覧、待機キュー。**0600** |
+| `<GAV_IMAGE_CACHE_DIR>`（既定 `<state>/images`） | URL からダウンロードした qcow2 |
+
+- bbolt の更新はトランザクションで行われ、`run` だけが書き込みます。
+- 既存の `catalog.json` / `state.json` がある場合、bbolt が空の初回起動時に
+  一度だけインポートします。以降は bbolt が正です。
+- Gitea の登録トークン・webhook シークレットは bbolt 内に平文で入るため、
+  ファイル権限（0600）とバックアップの管理に注意してください。
+- 環境変数は **初期シード** と Gitea 設定のフォールバックです。UI で保存した値が優先されます。
+- バックアップは `controller.db` と `images/` を取得するのが簡単です。イメージは URL を
+  登録していれば再ダウンロードできます。
+
 ### カタログファイル
 
-設定は `GAV_CATALOG_FILE`（既定 `<GAV_STATE_DIR>/catalog.json`）に保存されます。
+設定は controller の bbolt データベースに保存されます。以下は論理的なカタログの例です
+（旧バージョンの `catalog.json` は初回にインポートされます）。
 
 ```json
 {
@@ -526,8 +587,9 @@ IP を静的に払い出しません。
 
 ## 管理 UI（Next.js + Chakra UI）
 
-`gitea-actions-vm serve` はプールコントローラと同時に、管理用の JSON API と
+`gitea-actions-vm serve` は controller に gRPC で接続し、管理用 JSON API と
 Next.js 16 の **static export**（`output: "export"`）を配信します。
+controller（`gitea-actions-vm run`）は別プロセスで起動してください。
 UI は [Chakra UI v3](https://chakra-ui.com/) で作られており、ビルド後は
 Node.js 不要で Go バイナリ（+ 静的ファイル）だけで動きます。
 
@@ -539,16 +601,21 @@ Node.js 不要で Go バイナリ（+ 静的ファイル）だけで動きます
 
 ```console
 $ make ui                       # cd ui && npm ci && npm run build（ui/out を生成）
-$ gitea-actions-vm serve        # http://127.0.0.1:8080
+$ gitea-actions-vm run          # controller（bbolt/gRPC/webhook）
+$ gitea-actions-vm serve        # 管理 UI/API（http://127.0.0.1:8080）
 ```
 
 `serve` は次の環境変数を尊重します。
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `GAV_HTTP_ADDR` | `127.0.0.1:8080` | 待ち受けアドレス（`--http-addr` で上書き可） |
+| `GAV_HTTP_ADDR` | `127.0.0.1:8080` | 管理 UI/API の待ち受けアドレス（`--http-addr` で上書き可） |
 | `GAV_UI_DIR` | `ui/out` | エクスポート済み UI のディレクトリ（`--ui-dir` で上書き可） |
 | `GAV_HTTP_TOKEN` | （空） | 設定すると `/api/v1/*` に Bearer トークンが必要 |
+| `GAV_GRPC_ADDR` | `127.0.0.1:9090` | controller の gRPC 待ち受け（`serve` が接続） |
+| `GAV_GRPC_TOKEN` | （空） | controller gRPC の共有トークン。`run`/`serve` で同じ値 |
+| `GAV_WEBHOOK_ADDR` | `127.0.0.1:8081` | controller の webhook 待ち受け（管理 API とは別ポート） |
+| `GAV_WEBHOOK_URL` | 自動 | UI に表示する公開 webhook URL（NAT/プロキシ用） |
 
 UI では以下を操作できます。
 
@@ -560,7 +627,8 @@ UI では以下を操作できます。
 - 管理下 VM の一覧（プロファイル・**ジョブ ID / リポジトリ**・ラベル・
   リソース・状態・IP・経過時間）を 5 秒ごとに自動更新
 - **待機キュー**（順番・ジョブ・ラベル・待機時間）の表示
-- スケジューリング設定（`on-demand` / `pool`、最大 VM 数、Webhook URL の確認）
+- スケジューリング設定（`on-demand` / `pool`、最大 VM 数）
+- **Gitea 連携設定**（URL、登録トークン、webhook シークレット、Webhook URL の確認）
 - 「Reconcile」でプールを即時補充（オンデマンドでは保留ジョブの処理）
 - `GAV_HTTP_TOKEN` 設定時のトークン入力（ブラウザの localStorage に保存）
 
@@ -571,7 +639,8 @@ UI では以下を操作できます。
 | `GET` | `/api/v1/health` | ヘルスチェック（認証不要） |
 | `GET` | `/api/v1/settings` | スケジューリング設定（mode / maxVms） |
 | `PUT` | `/api/v1/settings` | スケジューリング設定を変更 |
-| `POST` | `/api/v1/gitea/webhook` | Gitea `workflow_job` webhook（署名検証） |
+| `GET` | `/api/v1/gitea` | Gitea 連携設定（シークレットは返さない） |
+| `PUT` | `/api/v1/gitea` | Gitea URL・登録トークン・webhook シークレットを変更 |
 | `GET` | `/api/v1/overview` | プール設定・稼働状況 |
 | `GET` | `/api/v1/instances` | 管理下 VM の一覧（libvirt の現在状態つき） |
 | `GET` | `/api/v1/queue` | 待機中のジョブ（順番・待機時間） |
@@ -610,30 +679,33 @@ API は CORS を許可しているため、Next.js の dev サーバから直接
 
 ## systemd で常駐
 
-`deploy/gitea-actions-vm.service` を参照してください。
+controller と Web は別ユニットです。
+
+- `deploy/gitea-actions-vm.service`: controller（bbolt / gRPC / webhook）
+- `deploy/gitea-actions-vm-web.service`: 管理 API/UI
 
 ```bash
 sudo useradd --system --home /var/lib/gitea-actions-vm --create-home gitea-actions-vm
 sudo usermod -aG libvirt gitea-actions-vm
 sudo install -d -m 0755 /etc/gitea-actions-vm
 sudo install -m 0600 /dev/null /etc/gitea-actions-vm/env
-sudoedit /etc/gitea-actions-vm/env          # GAV_* を書く（登録トークンを含むので 0600）
+sudoedit /etc/gitea-actions-vm/env          # GAV_* と GAV_GRPC_TOKEN を書く
 sudo install -m 0644 deploy/gitea-actions-vm.service /etc/systemd/system/
+sudo install -m 0644 deploy/gitea-actions-vm-web.service /etc/systemd/system/
 sudo install -m 0755 bin/gitea-actions-vm /usr/local/bin/
 sudo systemctl daemon-reload
-sudo systemctl enable --now gitea-actions-vm
+sudo systemctl enable --now gitea-actions-vm gitea-actions-vm-web
 ```
 
-管理 UI も常駐させる場合は、UI を `/usr/share/gitea-actions-vm/ui` に配置し、
-`/etc/gitea-actions-vm/env` に `GAV_HTTP_ADDR=127.0.0.1:8080` と
-`GAV_UI_DIR=/usr/share/gitea-actions-vm/ui` を追加したうえで、ユニットの
-`ExecStart` を `serve` に変更してください（[deploy/gitea-actions-vm.service](deploy/gitea-actions-vm.service)
-にコメント例があります）。
+UI を配置する場合:
 
 ```console
 $ sudo install -d /usr/share/gitea-actions-vm/ui
 $ sudo cp -r ui/out/. /usr/share/gitea-actions-vm/ui/
 ```
+
+`gitea-actions-vm-web.service` は `GAV_GRPC_ADDR` / `GAV_GRPC_TOKEN` で
+controller に接続します。`controller.db` は controller だけが開きます。
 
 `/etc/gitea-actions-vm/env` の例は [.env.example](.env.example) を参照してください。
 
@@ -652,12 +724,15 @@ $ sudo cp -r ui/out/. /usr/share/gitea-actions-vm/ui/
   ランナーの資格情報自体は失効します。
 - `GAV_SSH_KEY_FILE` / `GAV_SSH_AUTHORIZED_KEYS` は任意です。指定しない場合、
   VM へのログインは `virsh console` のみになります。
-- 状態ファイル（`state.json`）は 0600 で保存されます。登録トークンは含みません。
+- controller の bbolt（`controller.db`）は 0600 で保存されます。
+- controller gRPC は既定で loopback です。`GAV_GRPC_TOKEN` を `run`/`serve` で
+  共有し、リモート配置する場合は TLS 終端を前段に置いてください。
 
 ## トラブルシューティング
 
 1. `gitea-actions-vm doctor` で libvirt・ストレージプール・osinfo-db・
    ベースイメージ・IP プール・ブリッジ／ネットワークを確認。
+   `doctor` は `controller.db` を開くため、controller を停止してから実行します。
 2. VM のコンソールを見る:
    ```console
    $ virsh console gav-xxxxxxxx      # 抜けるには Ctrl-]

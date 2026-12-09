@@ -28,11 +28,13 @@ import (
 	"gitea-actions-vm/internal/catalog"
 	"gitea-actions-vm/internal/cloudinit"
 	"gitea-actions-vm/internal/config"
+	"gitea-actions-vm/internal/control"
 	"gitea-actions-vm/internal/ipam"
 	"gitea-actions-vm/internal/osdb"
 	"gitea-actions-vm/internal/pool"
 	"gitea-actions-vm/internal/seed"
 	"gitea-actions-vm/internal/vm"
+	"gitea-actions-vm/internal/webhook"
 )
 
 // version is overridden with -ldflags "-X main.version=...".
@@ -111,9 +113,11 @@ The most important ones:
   GAV_BASE_IMAGE               (optional) initial catalog seed image
   GAV_POOL_SIZE                (optional) initial default profile size
   GAV_MAX_VMS                  global VM limit (UI can change it)
-  GAV_GITEA_URL                Gitea URL used by the in-VM runner
-  GAV_RUNNER_REGISTRATION_TOKEN  Gitea runner registration token
+  GAV_GITEA_URL                Gitea URL (fallback; the UI can set it)
+  GAV_RUNNER_REGISTRATION_TOKEN  Gitea runner token (fallback; the UI can set it)
   GAV_RUNNER_LABELS            (optional) initial profile labels; the UI manages profiles
+  GAV_WEBHOOK_ADDR             controller webhook listen address (default 127.0.0.1:8081)
+  GAV_WEBHOOK_URL              public webhook URL shown to Gitea (optional)
   GAV_HTTP_ADDR                serve: listen address (default 127.0.0.1:8080)
   GAV_UI_DIR                   serve: directory of the exported Next.js UI
                                (default ui/out)
@@ -181,8 +185,8 @@ func cmdRun(args []string) error {
 	if len(manager.Catalog().Snapshot().Profiles) == 0 {
 		logger.Warn("no profiles are configured; add an image and label profile with `gitea-actions-vm serve`")
 	}
-	if !cfg.RunnerEnabled() && !cfg.JobEnabled() {
-		logger.Warn("neither a Gitea runner nor GAV_JOB_SCRIPT is configured; VMs will idle until GAV_MAX_LIFETIME")
+	if !manager.GiteaConfigured() && !cfg.JobEnabled() {
+		logger.Warn("Gitea is not configured; set the URL and registration token in the Web UI (or GAV_GITEA_URL / GAV_RUNNER_REGISTRATION_TOKEN)")
 	}
 
 	ctx, stop := signalContext()
@@ -194,7 +198,43 @@ func cmdRun(args []string) error {
 		}
 		return manager.Reconcile(ctx)
 	}
-	return manager.Run(ctx)
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- manager.Run(ctx) }()
+	webhookErr := startWebhook(ctx, cfg, manager, logger)
+	grpcErr := make(chan error, 1)
+	go func() {
+		grpcErr <- control.NewServer(manager, cfg, version, logger).ListenAndServe(ctx)
+	}()
+
+	select {
+	case err := <-runErr:
+		return err
+	case err := <-webhookErr:
+		stop()
+		return err
+	case err := <-grpcErr:
+		stop()
+		return err
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// startWebhook runs the Gitea workflow_job listener owned by the controller.
+// It returns a nil channel when the listener is disabled.
+func startWebhook(ctx context.Context, cfg *config.Config, manager *pool.Manager, logger *slog.Logger) <-chan error {
+	if cfg == nil || cfg.WebhookAddr == "" {
+		logger.Warn("webhook listener disabled (GAV_WEBHOOK_ADDR is empty); Gitea jobs will stay queued")
+		return nil
+	}
+	if manager.Gitea().WebhookSecret == "" {
+		logger.Warn("webhook secret is not configured; set it in the Web UI or GAV_GITEA_WEBHOOK_SECRET (the listener returns 503 until then)")
+	}
+	listener := webhook.New(manager, cfg, logger)
+	errCh := make(chan error, 1)
+	go func() { errCh <- listener.ListenAndServe(ctx) }()
+	return errCh
 }
 
 func cmdCreate(args []string) error {
@@ -208,20 +248,20 @@ func cmdCreate(args []string) error {
 		return err
 	}
 
-	cfg, logger, err := loadConfig(logLevel)
+	cfg, _, err := loadConfig(logLevel)
 	if err != nil {
 		return err
 	}
-	manager, err := pool.New(cfg, logger)
+	client, err := control.Dial(cfg)
 	if err != nil {
 		return err
 	}
-	defer manager.Close()
+	defer client.Close()
 
 	ctx, stop := signalContext()
 	defer stop()
 
-	inst, err := manager.Create(ctx, *profileName)
+	_, inst, err := client.CreateInstance(ctx, *profileName)
 	if err != nil {
 		return err
 	}
@@ -242,14 +282,14 @@ func cmdCreate(args []string) error {
 		fmt.Printf("gateway:  %s\n", inst.Gateway)
 	}
 	fmt.Printf("os:       %s\n", inst.OSID)
-	fmt.Printf("rootvol:  %s/%s\n", inst.Pool, inst.RootVolume)
-	fmt.Printf("seedvol:  %s/%s\n", inst.Pool, inst.SeedVolume)
+	fmt.Printf("rootvol:  %s/%s\n", inst.StoragePool, inst.RootVolume)
+	fmt.Printf("seedvol:  %s/%s\n", inst.StoragePool, inst.SeedVolume)
 	if inst.DHCP {
 		fmt.Printf("ssh:      address assigned by DHCP (unknown to the controller)\n")
 	} else {
 		fmt.Printf("ssh:      ssh %s@%s\n", cfg.RunnerUser, inst.IP)
 	}
-	fmt.Printf("console:  virsh console %s   (exit with Ctrl+]\n", inst.Name)
+	fmt.Printf("console:  virsh console %s   (exit with Ctrl-]\n", inst.Name)
 
 	if *wait {
 		if inst.DHCP {
@@ -273,53 +313,54 @@ func cmdList(args []string) error {
 		return err
 	}
 
-	cfg, logger, err := loadConfig(logLevel)
+	cfg, _, err := loadConfig(logLevel)
 	if err != nil {
 		return err
 	}
-	manager, err := pool.New(cfg, logger)
+	client, err := control.Dial(cfg)
 	if err != nil {
 		return err
 	}
-	defer manager.Close()
+	defer client.Close()
 
-	type row struct {
-		pool.Instance
-		State string `json:"state"`
-	}
-	rows := make([]row, 0)
-	for _, inst := range manager.Store().List() {
-		state, err := manager.InstanceState(inst.Name)
-		if err != nil {
-			if errors.Is(err, vm.ErrDomainNotFound) {
-				state = vm.StateAbsent
-			} else {
-				return err
-			}
-		}
-		rows = append(rows, row{Instance: inst, State: string(state)})
+	ctx, stop := signalContext()
+	defer stop()
+	snap, err := client.Snapshot(ctx)
+	if err != nil {
+		return err
 	}
 
 	if *asJSON {
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
-		return encoder.Encode(rows)
+		return encoder.Encode(snap.Instances)
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tPROFILE\tSTATE\tIP\tMAC\tOS\tRUNNER\tAGE")
-	for _, r := range rows {
-		ip := r.IP
-		if r.DHCP {
+	for _, inst := range snap.Instances {
+		ip := inst.IP
+		if inst.DHCP {
 			ip = "DHCP"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
-			r.Name, r.Profile, r.State, ip, r.MAC, r.OSID, r.Runner, r.AgeString())
+			inst.Name, inst.Profile, inst.State, ip, inst.MAC, inst.OSID, inst.Runner, formatSeconds(inst.AgeSeconds))
 	}
-	if len(rows) == 0 {
-		fmt.Fprintln(tw, "(no runner VMs; start `gitea-actions-vm run` or `create`)")
+	if len(snap.Instances) == 0 {
+		fmt.Fprintln(tw, "(no runner VMs)")
 	}
 	return tw.Flush()
+}
+
+func formatSeconds(seconds int64) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%ds", seconds)
+	}
+	minutes := seconds / 60
+	if minutes < 60 {
+		return fmt.Sprintf("%dm %ds", minutes, seconds%60)
+	}
+	return fmt.Sprintf("%dh %dm", minutes/60, minutes%60)
 }
 
 func cmdDestroy(args []string) error {
@@ -331,22 +372,28 @@ func cmdDestroy(args []string) error {
 		return err
 	}
 
-	cfg, logger, err := loadConfig(logLevel)
+	cfg, _, err := loadConfig(logLevel)
 	if err != nil {
 		return err
 	}
-	manager, err := pool.New(cfg, logger)
+	client, err := control.Dial(cfg)
 	if err != nil {
 		return err
 	}
-	defer manager.Close()
+	defer client.Close()
 
 	ctx, stop := signalContext()
 	defer stop()
 
 	if *all {
-		if err := manager.DestroyAll(ctx); err != nil {
+		snap, err := client.Snapshot(ctx)
+		if err != nil {
 			return err
+		}
+		for _, inst := range snap.Instances {
+			if _, err := client.DestroyInstance(ctx, inst.Name); err != nil {
+				return err
+			}
 		}
 		fmt.Println("destroyed all managed runner VMs")
 		return nil
@@ -356,7 +403,7 @@ func cmdDestroy(args []string) error {
 	if name == "" {
 		return errors.New("usage: gitea-actions-vm destroy <name> | destroy --all")
 	}
-	if err := manager.Destroy(ctx, name); err != nil {
+	if _, err := client.DestroyInstance(ctx, name); err != nil {
 		return err
 	}
 	fmt.Printf("destroyed %s\n", name)
@@ -386,25 +433,44 @@ func cmdRender(args []string) error {
 	if err != nil {
 		return err
 	}
-	cat, err := catalog.Load(cfg.CatalogFile)
+	client, err := control.Dial(cfg)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		cat = catalog.DefaultFromConfig(cfg)
+		return fmt.Errorf("render needs a running controller: %w", err)
 	}
-	profile, ok := cat.Profile(*profileName)
-	if !ok {
+	defer client.Close()
+	ctx, stop := signalContext()
+	defer stop()
+	snap, err := client.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("render needs a running controller: %w", err)
+	}
+	var (
+		profile catalog.Profile
+		image   catalog.Image
+		found   bool
+	)
+	for _, candidate := range snap.Profiles {
+		if *profileName == "" || candidate.Name == *profileName {
+			profile = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
 		if *profileName != "" {
-			return fmt.Errorf("profile %q not found in %s", *profileName, cfg.CatalogFile)
+			return fmt.Errorf("profile %q not found in the controller catalog", *profileName)
 		}
-		if len(cat.Profiles) == 0 {
-			return errors.New("no profiles are configured")
-		}
-		profile = cat.Profiles[0]
+		return errors.New("no profiles are configured")
 	}
-	image, ok := cat.Image(profile.ImageID)
-	if !ok {
+	found = false
+	for _, candidate := range snap.Images {
+		if candidate.ID == profile.ImageID {
+			image = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
 		return fmt.Errorf("profile %q references unknown image %q", profile.Name, profile.ImageID)
 	}
 	memoryMB := profile.MemoryMB
@@ -487,7 +553,7 @@ func cmdRender(args []string) error {
 
 	if *only == "seed" || *only == "all" {
 		var runner *cloudinit.Runner
-		if cfg.RunnerEnabled() && !cfg.JobEnabled() && len(profile.Labels) > 0 {
+		if cfg.GiteaURL != "" && cfg.RegistrationToken != "" && !cfg.JobEnabled() && len(profile.Labels) > 0 {
 			runner = pool.RunnerFromConfig(cfg)
 			runner.Labels = append([]string{}, profile.Labels...)
 		}
@@ -557,7 +623,9 @@ func cmdEnv(args []string) error {
 	}
 	fmt.Printf(`GAV_LIBVIRT_URI=%s
 GAV_STATE_DIR=%s
+GAV_DB_FILE=%s
 GAV_CATALOG_FILE=%s
+GAV_IMAGE_CACHE_DIR=%s
 GAV_STORAGE_POOL=%s
 GAV_STORAGE_DIR=%s
 GAV_OS_ID=%s
@@ -577,16 +645,20 @@ GAV_POOL_SIZE=%d
 GAV_RECONCILE_INTERVAL=%s
 GAV_MAX_LIFETIME=%s
 GAV_RUNNER_LABELS=%s
+GAV_WEBHOOK_ADDR=%s
+GAV_WEBHOOK_URL=%s
+GAV_GRPC_ADDR=%s
+GAV_GRPC_TOKEN=%s
 GAV_GITEA_URL=%s
 GAV_RUNNER_REGISTRATION_TOKEN=%s
 GAV_GITEA_WEBHOOK_SECRET=%s
 `,
-		cfg.LibvirtURI, cfg.StateDir, cfg.CatalogFile, cfg.StoragePool, cfg.StorageDir,
+		cfg.LibvirtURI, cfg.StateDir, cfg.DBFile, cfg.CatalogFile, cfg.ImageCacheDir, cfg.StoragePool, cfg.StorageDir,
 		cfg.OSID, cfg.BaseImage, cfg.Arch,
 		cfg.Bridge, cfg.Network, cfg.DHCP, cfg.IPCIDR, cfg.IPRange, cfg.IPGateway,
 		strings.Join(cfg.DNS(), ","), cfg.MACPrefix,
 		cfg.PoolMode, cfg.MaxVMs, cfg.PoolSize, cfg.ReconcileInterval, cfg.MaxLifetime,
-		strings.Join(cfg.RunnerLabels, ","), cfg.GiteaURL, token, webhookSecret,
+		strings.Join(cfg.RunnerLabels, ","), cfg.WebhookAddr, cfg.WebhookPublicURL, cfg.GRPCAddr, redactString(cfg.GRPCToken), cfg.GiteaURL, token, webhookSecret,
 	)
 	return nil
 }

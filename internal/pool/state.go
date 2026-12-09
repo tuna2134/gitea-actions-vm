@@ -9,6 +9,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"gitea-actions-vm/internal/boltstore"
 )
 
 const stateFileName = "state.json"
@@ -70,8 +72,48 @@ type stateFile struct {
 // Store owns the on-disk state file.
 type Store struct {
 	path  string
+	bolt  *boltstore.Store
 	mu    sync.Mutex
 	state stateFile
+}
+
+// OpenStoreBolt loads the controller state from bbolt, importing a legacy
+// state.json exactly once when the bucket is empty.
+func OpenStoreBolt(store *boltstore.Store, legacyPath string) (*Store, error) {
+	if store == nil {
+		return nil, errors.New("state: nil bolt store")
+	}
+	loaded := stateFile{Version: stateVersion, Instances: map[string]Instance{}}
+	data, err := store.LoadState()
+	if err != nil {
+		return nil, fmt.Errorf("loading state from controller database: %w", err)
+	}
+	if data != nil {
+		if err := json.Unmarshal(data, &loaded); err != nil {
+			return nil, fmt.Errorf("parsing controller state: %w", err)
+		}
+	} else if legacyPath != "" {
+		if legacy, err := os.ReadFile(legacyPath); err == nil {
+			if err := json.Unmarshal(legacy, &loaded); err != nil {
+				return nil, fmt.Errorf("parsing legacy %s: %w", legacyPath, err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("reading legacy %s: %w", legacyPath, err)
+		}
+	}
+	if loaded.Version != stateVersion {
+		return nil, fmt.Errorf("unsupported state version %d", loaded.Version)
+	}
+	if loaded.Instances == nil {
+		loaded.Instances = map[string]Instance{}
+	}
+	out := &Store{path: legacyPath, bolt: store, state: loaded}
+	if data == nil {
+		if err := out.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // OpenStore loads (or initialises) the state file inside dir.
@@ -216,6 +258,16 @@ func (s *Store) Remove(name string) error {
 func (s *Store) saveLocked() error {
 	s.state.Version = stateVersion
 	s.state.UpdatedAt = time.Now().UTC()
+	if s.bolt != nil {
+		data, err := json.Marshal(s.state)
+		if err != nil {
+			return fmt.Errorf("encoding state: %w", err)
+		}
+		if err := s.bolt.SaveState(data); err != nil {
+			return fmt.Errorf("saving state to controller database: %w", err)
+		}
+		return nil
+	}
 
 	data, err := json.MarshalIndent(s.state, "", "  ")
 	if err != nil {

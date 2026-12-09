@@ -1,17 +1,14 @@
-// Package api exposes the gitea-actions-vm fleet over a small JSON API and
-// serves the statically exported Next.js management UI.
+// Package api exposes the controller state over a small JSON API and serves
+// the statically exported Next.js management UI.
 //
-// The API is intentionally small: read the fleet, create one VM, destroy one
-// VM, and trigger a reconcile.  The heavy lifting (and all locking) stays in
-// pool.Manager.
+// The API is a thin gateway: all state lives in the controller (bbolt) and is
+// reached over gRPC.  It deliberately has no direct libvirt or database
+// access.
 package api
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,83 +19,63 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"gitea-actions-vm/internal/catalog"
-	"gitea-actions-vm/internal/config"
-	"gitea-actions-vm/internal/ipam"
-	"gitea-actions-vm/internal/pool"
-	"gitea-actions-vm/internal/storage"
-	"gitea-actions-vm/internal/vm"
+	"gitea-actions-vm/internal/control"
 )
 
-// Fleet is the subset of pool.Manager used by the HTTP API.  It is an
-// interface so handlers can be tested without libvirt.
-type Fleet interface {
-	Create(ctx context.Context, profile string) (pool.Instance, error)
-	Destroy(ctx context.Context, name string) error
-	Reconcile(ctx context.Context) error
-	RequestJob(ctx context.Context, request pool.JobRequest) error
-	CompleteJob(ctx context.Context, jobID int64) error
-	ValidateProfile(profile catalog.Profile) error
-	PendingJobs() []pool.JobRequest
-	Instances() []pool.Instance
-	InstanceState(name string) (vm.State, error)
-	Allocator() *ipam.Allocator
+// Backend is the controller RPC surface used by the management API.
+type Backend interface {
+	Snapshot(ctx context.Context) (control.Snapshot, error)
+	CreateInstance(ctx context.Context, profile string) (control.Snapshot, control.Instance, error)
+	DestroyInstance(ctx context.Context, name string) (control.Snapshot, error)
+	Reconcile(ctx context.Context) (control.Snapshot, error)
+	UpsertImage(ctx context.Context, image catalog.Image) (control.Snapshot, error)
+	DeleteImage(ctx context.Context, id string) (control.Snapshot, error)
+	UpsertProfile(ctx context.Context, profile catalog.Profile) (control.Snapshot, error)
+	DeleteProfile(ctx context.Context, name string) (control.Snapshot, error)
+	UpdateSettings(ctx context.Context, settings control.Settings) (control.Snapshot, error)
+	UpdateGitea(ctx context.Context, update control.GiteaUpdate) (control.Snapshot, error)
 }
 
 // Options configures a Server.
 type Options struct {
-	Fleet         Fleet
-	Config        *config.Config
-	Catalog       *catalog.Store
-	Logger        *slog.Logger
-	Version       string
-	Token         string
-	WebhookSecret string
-	UIDir         string
+	Backend Backend
+	Logger  *slog.Logger
+	Version string
+	Token   string
+	UIDir   string
 }
 
 // Server serves the API and the exported UI.
 type Server struct {
-	fleet         Fleet
-	cfg           *config.Config
-	catalog       *catalog.Store
-	logger        *slog.Logger
-	version       string
-	token         string
-	webhookSecret string
-	uiDir         string
-	started       time.Time
+	backend Backend
+	logger  *slog.Logger
+	version string
+	token   string
+	uiDir   string
 }
 
 // New validates the options and returns a server.
 func New(opts Options) (*Server, error) {
-	if opts.Fleet == nil {
-		return nil, errors.New("api: nil fleet")
-	}
-	if opts.Config == nil {
-		return nil, errors.New("api: nil config")
-	}
-	if opts.Catalog == nil {
-		return nil, errors.New("api: nil catalog")
+	if opts.Backend == nil {
+		return nil, errors.New("api: nil backend")
 	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Server{
-		fleet:         opts.Fleet,
-		cfg:           opts.Config,
-		catalog:       opts.Catalog,
-		logger:        logger,
-		version:       opts.Version,
-		token:         strings.TrimSpace(opts.Token),
-		webhookSecret: strings.TrimSpace(opts.WebhookSecret),
-		uiDir:         strings.TrimSpace(opts.UIDir),
-		started:       time.Now(),
+		backend: opts.Backend,
+		logger:  logger,
+		version: opts.Version,
+		token:   strings.TrimSpace(opts.Token),
+		uiDir:   strings.TrimSpace(opts.UIDir),
 	}, nil
 }
 
@@ -123,7 +100,7 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      10 * time.Minute, // create/reconcile can be slow
+		WriteTimeout:      10 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
 
@@ -133,34 +110,26 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 		defer shutdownCancel()
 		_ = server.Shutdown(shutdownCtx)
 	}()
-
-	ui := s.uiDir
-	if ui == "" {
-		ui = "(disabled)"
+	err := server.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
 	}
-	s.logger.Info("management UI listening", "addr", addr, "ui_dir", ui, "auth", s.token != "")
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return err
 }
-
-// ---------------------------------------------------------------------------
-// API
-// ---------------------------------------------------------------------------
 
 func (s *Server) apiHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
-	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
-	mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
-	mux.HandleFunc("POST /api/v1/gitea/webhook", s.handleGiteaWebhook)
 	mux.HandleFunc("GET /api/v1/instances", s.handleListInstances)
 	mux.HandleFunc("GET /api/v1/queue", s.handleListQueue)
 	mux.HandleFunc("POST /api/v1/instances", s.handleCreateInstance)
 	mux.HandleFunc("DELETE /api/v1/instances/{name}", s.handleDestroyInstance)
 	mux.HandleFunc("POST /api/v1/reconcile", s.handleReconcile)
+	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
+	mux.HandleFunc("GET /api/v1/gitea", s.handleGetGitea)
+	mux.HandleFunc("PUT /api/v1/gitea", s.handlePutGitea)
 	mux.HandleFunc("GET /api/v1/images", s.handleListImages)
 	mux.HandleFunc("POST /api/v1/images", s.handleUpsertImage)
 	mux.HandleFunc("DELETE /api/v1/images/{id}", s.handleDeleteImage)
@@ -177,7 +146,7 @@ func (s *Server) apiHandler() http.Handler {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Vary", "Origin")
 		if r.Method == http.MethodOptions {
@@ -190,7 +159,7 @@ func withCORS(next http.Handler) http.Handler {
 
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.token == "" || r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/gitea/webhook" || r.Method == http.MethodOptions {
+		if s.token == "" || r.URL.Path == "/api/v1/health" || r.Method == http.MethodOptions {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -208,22 +177,40 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"version": s.version,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.version})
+}
+
+func (s *Server) snapshot(ctx context.Context) (control.Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return s.backend.Snapshot(ctx)
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.overview())
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Overview)
 }
 
 func (s *Server) handleListInstances(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.listInstances())
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Instances)
 }
 
 func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.queue())
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Queue)
 }
 
 func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
@@ -236,25 +223,14 @@ func (s *Server) handleCreateInstance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-
-	inst, err := s.fleet.Create(ctx, request.Profile)
+	_, inst, err := s.backend.CreateInstance(ctx, request.Profile)
 	if err != nil {
-		s.logger.Error("api: create VM failed", "error", err)
-		if errors.Is(err, catalog.ErrNotFound) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if errors.Is(err, pool.ErrMaxVMs) {
-			writeError(w, http.StatusTooManyRequests, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeBackendError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, s.toInstance(inst))
+	writeJSON(w, http.StatusCreated, inst)
 }
 
 func (s *Server) handleDestroyInstance(w http.ResponseWriter, r *http.Request) {
@@ -263,39 +239,32 @@ func (s *Server) handleDestroyInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing VM name")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-
-	if err := s.fleet.Destroy(ctx, name); err != nil {
-		if errors.Is(err, pool.ErrInstanceNotFound) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		s.logger.Error("api: destroy VM failed", "vm", name, "error", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if _, err := s.backend.DestroyInstance(ctx, name); err != nil {
+		writeBackendError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleReconcile(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-
-	if err := s.fleet.Reconcile(ctx); err != nil {
-		s.logger.Error("api: reconcile failed", "error", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if _, err := s.backend.Reconcile(ctx); err != nil {
+		writeBackendError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "instances": s.listInstances()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// ---------------------------------------------------------------------------
-// catalog
-// ---------------------------------------------------------------------------
-
 func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.catalog.Images())
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Images)
 }
 
 func (s *Server) handleUpsertImage(w http.ResponseWriter, r *http.Request) {
@@ -304,22 +273,14 @@ func (s *Server) handleUpsertImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	// Validate that the path is a readable image the controller can upload.
-	info, err := storage.InspectImage(image.Path)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
+	snap, err := s.backend.UpsertImage(ctx, image)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeBackendError(w, err)
 		return
 	}
-	if info.Format != "qcow2" {
-		writeError(w, http.StatusBadRequest, "only qcow2 cloud images can be resized; "+image.Path+" is "+info.Format)
-		return
-	}
-	if err := s.catalog.UpsertImage(image); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.triggerReconcile()
-	writeJSON(w, http.StatusOK, s.catalog.Snapshot())
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
@@ -328,19 +289,23 @@ func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing image id")
 		return
 	}
-	if err := s.catalog.DeleteImage(id); err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeError(w, http.StatusConflict, err.Error())
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	snap, err := s.backend.DeleteImage(ctx, id)
+	if err != nil {
+		writeBackendError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.catalog.Snapshot())
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.catalog.Profiles())
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Profiles)
 }
 
 func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request) {
@@ -349,16 +314,14 @@ func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if err := s.fleet.ValidateProfile(profile); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	snap, err := s.backend.UpsertProfile(ctx, profile)
+	if err != nil {
+		writeBackendError(w, err)
 		return
 	}
-	if err := s.catalog.UpsertProfile(profile); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.triggerReconcile()
-	writeJSON(w, http.StatusOK, s.catalog.Snapshot())
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
@@ -367,436 +330,86 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing profile name")
 		return
 	}
-	if err := s.catalog.DeleteProfile(name); err != nil {
-		if errors.Is(err, catalog.ErrNotFound) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, err.Error())
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	snap, err := s.backend.DeleteProfile(ctx, name)
+	if err != nil {
+		writeBackendError(w, err)
 		return
 	}
-	s.triggerReconcile()
-	writeJSON(w, http.StatusOK, s.catalog.Snapshot())
-}
-
-// triggerReconcile applies catalog changes in the background.  The controller
-// loop would pick them up anyway; this just makes the UI feel immediate.
-func (s *Server) triggerReconcile() {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-		if err := s.fleet.Reconcile(ctx); err != nil {
-			s.logger.Error("reconcile after catalog change failed", "error", err)
-		}
-	}()
-}
-
-// ---------------------------------------------------------------------------
-// settings
-// ---------------------------------------------------------------------------
-
-type settingsView struct {
-	Mode   string `json:"mode"`
-	MaxVMs int    `json:"maxVms"`
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	cat := s.catalog.Snapshot()
-	writeJSON(w, http.StatusOK, settingsView{Mode: cat.Mode, MaxVMs: cat.MaxVMs})
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Settings)
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
-	var request settingsView
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	var settings control.Settings
+	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	mode := strings.TrimSpace(request.Mode)
-	if mode == "" {
-		mode = s.catalog.Snapshot().Mode
-	}
-	if err := s.catalog.UpdateSettings(mode, request.MaxVMs); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.triggerReconcile()
-	writeJSON(w, http.StatusOK, s.catalog.Snapshot())
-}
-
-// ---------------------------------------------------------------------------
-// Gitea workflow_job webhook
-// ---------------------------------------------------------------------------
-
-type giteaWorkflowJob struct {
-	ID         int64    `json:"id"`
-	RunID      int64    `json:"run_id"`
-	Name       string   `json:"name"`
-	Labels     []string `json:"labels"`
-	Status     string   `json:"status"`
-	RunnerID   int64    `json:"runner_id"`
-	RunnerName string   `json:"runner_name"`
-}
-
-type giteaWebhookPayload struct {
-	Action      string            `json:"action"`
-	WorkflowJob *giteaWorkflowJob `json:"workflow_job"`
-	Repository  *struct {
-		FullName string `json:"full_name"`
-	} `json:"repository"`
-}
-
-func (s *Server) handleGiteaWebhook(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 5<<20))
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	snap, err := s.backend.UpdateSettings(ctx, settings)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "cannot read body: "+err.Error())
+		writeBackendError(w, err)
 		return
 	}
-	if s.webhookSecret != "" && !s.verifyWebhook(body, r) {
-		writeError(w, http.StatusUnauthorized, "invalid webhook signature")
-		return
-	}
-	event := r.Header.Get("X-Gitea-Event")
-	if event != "" && event != "workflow_job" {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	var payload giteaWebhookPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
-		return
-	}
-	job := payload.WorkflowJob
-	if job == nil || job.ID == 0 {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	repo := ""
-	if payload.Repository != nil {
-		repo = payload.Repository.FullName
-	}
+	writeJSON(w, http.StatusOK, snap)
+}
 
-	switch payload.Action {
-	case "queued":
-		request := pool.JobRequest{
-			ID:     job.ID,
-			RunID:  job.RunID,
-			Repo:   repo,
-			Labels: job.Labels,
-		}
-		if err := s.fleet.RequestJob(r.Context(), request); err != nil {
-			switch {
-			case errors.Is(err, pool.ErrNoProfile):
-				s.logger.Warn("ignoring job: no profile matches its labels", "job_id", job.ID, "labels", strings.Join(job.Labels, ","))
-				writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "ignored": "no matching profile"})
-				return
-			case errors.Is(err, pool.ErrNotOnDemand):
-				writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "ignored": "pool mode"})
-				return
-			}
-			s.logger.Error("cannot queue job", "job_id", job.ID, "error", err)
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		s.triggerReconcile()
-		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
-	case "completed":
-		go func(jobID int64) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-			defer cancel()
-			if err := s.fleet.CompleteJob(ctx, jobID); err != nil {
-				s.logger.Error("cannot delete VM for completed job", "job_id", jobID, "error", err)
-			}
-		}(job.ID)
-		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+func (s *Server) handleGetGitea(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.snapshot(r.Context())
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap.Gitea)
+}
+
+func (s *Server) handlePutGitea(w http.ResponseWriter, r *http.Request) {
+	var update control.GiteaUpdate
+	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	snap, err := s.backend.UpdateGitea(ctx, update)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func writeBackendError(w http.ResponseWriter, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, err.Error())
+		return
+	}
+	switch status.Code(err) {
+	case codes.NotFound:
+		writeError(w, http.StatusNotFound, err.Error())
+	case codes.InvalidArgument, codes.FailedPrecondition:
+		writeError(w, http.StatusBadRequest, err.Error())
+	case codes.Unauthenticated:
+		writeError(w, http.StatusBadGateway, "controller authentication failed")
+	case codes.ResourceExhausted:
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case codes.Unavailable:
+		writeError(w, http.StatusBadGateway, "controller is unavailable: "+err.Error())
 	default:
-		w.WriteHeader(http.StatusNoContent)
+		writeError(w, http.StatusInternalServerError, err.Error())
 	}
 }
-
-func (s *Server) verifyWebhook(body []byte, r *http.Request) bool {
-	signature := strings.TrimSpace(r.Header.Get("X-Gitea-Signature"))
-	if signature == "" {
-		signature = strings.TrimPrefix(r.Header.Get("X-Hub-Signature-256"), "sha256=")
-	}
-	if signature == "" {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(s.webhookSecret))
-	mac.Write(body)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	return subtle.ConstantTimeCompare([]byte(strings.ToLower(signature)), []byte(expected)) == 1
-}
-
-// ---------------------------------------------------------------------------
-// views
-// ---------------------------------------------------------------------------
-
-type overview struct {
-	Version           string            `json:"version"`
-	UptimeSeconds     int64             `json:"uptimeSeconds"`
-	PoolSize          int               `json:"poolSize"`
-	Instances         int               `json:"instances"`
-	Queued            int               `json:"queued"`
-	Queue             []queueEntry      `json:"queue"`
-	Mode              string            `json:"mode"`
-	MaxVMs            int               `json:"maxVms"`
-	DHCP              bool              `json:"dhcp"`
-	WebhookConfigured bool              `json:"webhookConfigured"`
-	Images            []catalog.Image   `json:"images"`
-	Profiles          []catalog.Profile `json:"profiles"`
-	CatalogFile       string            `json:"catalogFile"`
-	Network           networkInfo       `json:"network"`
-	IP                ipInfo            `json:"ip"`
-	OS                osInfo            `json:"os"`
-	Gitea             giteaInfo         `json:"gitea"`
-	Storage           storageInfo       `json:"storage"`
-	Controller        controllerInfo    `json:"controller"`
-}
-
-type networkInfo struct {
-	Mode    string `json:"mode"`
-	Bridge  string `json:"bridge"`
-	Network string `json:"network"`
-}
-
-type ipInfo struct {
-	CIDR      string   `json:"cidr"`
-	Range     string   `json:"range"`
-	Gateway   string   `json:"gateway"`
-	DNS       []string `json:"dns"`
-	MACPrefix string   `json:"macPrefix"`
-	Usable    int      `json:"usable"`
-}
-
-type osInfo struct {
-	ID        string `json:"id"`
-	Arch      string `json:"arch"`
-	BaseImage string `json:"baseImage"`
-	MemoryMB  uint64 `json:"memoryMb"`
-	VCPUs     int    `json:"vcpus"`
-	DiskGB    uint64 `json:"diskGb"`
-}
-
-type giteaInfo struct {
-	Configured    bool     `json:"configured"`
-	URL           string   `json:"url"`
-	Labels        []string `json:"labels"`
-	RunnerVersion string   `json:"runnerVersion"`
-	Ephemeral     bool     `json:"ephemeral"`
-	Sudo          bool     `json:"sudo"`
-	JobScript     bool     `json:"jobScript"`
-}
-
-type storageInfo struct {
-	Pool string `json:"pool"`
-	Dir  string `json:"dir"`
-}
-
-type controllerInfo struct {
-	ReconcileInterval string `json:"reconcileInterval"`
-	MaxLifetime       string `json:"maxLifetime"`
-	ShutdownGrace     string `json:"shutdownGrace"`
-}
-
-type instanceView struct {
-	Name        string    `json:"name"`
-	State       string    `json:"state"`
-	IP          string    `json:"ip"`
-	MAC         string    `json:"mac"`
-	PrefixLen   int       `json:"prefixLen"`
-	Gateway     string    `json:"gateway"`
-	OSID        string    `json:"osId"`
-	JobID       int64     `json:"jobId,omitempty"`
-	RunID       int64     `json:"runId,omitempty"`
-	Repo        string    `json:"repo,omitempty"`
-	ImageID     string    `json:"imageId"`
-	Profile     string    `json:"profile"`
-	Bridge      string    `json:"bridge,omitempty"`
-	Network     string    `json:"network,omitempty"`
-	DHCP        bool      `json:"dhcp,omitempty"`
-	Labels      []string  `json:"labels"`
-	VCPUs       int       `json:"vcpus"`
-	MemoryMB    uint64    `json:"memoryMb"`
-	DiskGB      uint64    `json:"diskGb"`
-	StoragePool string    `json:"storagePool"`
-	RootVolume  string    `json:"rootVolume"`
-	SeedVolume  string    `json:"seedVolume"`
-	CreatedAt   time.Time `json:"createdAt"`
-	AgeSeconds  int64     `json:"ageSeconds"`
-	Runner      bool      `json:"runner"`
-}
-
-func (s *Server) overview() overview {
-	c := s.cfg
-	mode := "network"
-	if c.Bridge != "" {
-		mode = "bridge"
-	}
-	usable := 0
-	if alloc := s.fleet.Allocator(); alloc != nil {
-		usable = alloc.Usable()
-	}
-	// Keep slices non-nil so the JSON API always emits [] rather than null;
-	// the UI renders them directly.
-	labels := append([]string{}, c.RunnerLabels...)
-	dns := append([]string{}, c.DNS()...)
-	cat := s.catalog.Snapshot()
-	images := append([]catalog.Image{}, cat.Images...)
-	profiles := append([]catalog.Profile{}, cat.Profiles...)
-	poolSize := 0
-	for _, profile := range profiles {
-		poolSize += profile.PoolSize
-	}
-	return overview{
-		Version:           s.version,
-		UptimeSeconds:     int64(time.Since(s.started).Seconds()),
-		PoolSize:          poolSize,
-		Instances:         len(s.fleet.Instances()),
-		Queued:            len(s.fleet.PendingJobs()),
-		Queue:             s.queue(),
-		Mode:              cat.Mode,
-		MaxVMs:            cat.MaxVMs,
-		DHCP:              c.DHCP,
-		WebhookConfigured: s.webhookSecret != "",
-		Images:            images,
-		Profiles:          profiles,
-		CatalogFile:       c.CatalogFile,
-		Network: networkInfo{
-			Mode:    mode,
-			Bridge:  c.Bridge,
-			Network: c.Network,
-		},
-		IP: ipInfo{
-			CIDR:      c.IPCIDR,
-			Range:     c.IPRange,
-			Gateway:   c.IPGateway,
-			DNS:       dns,
-			MACPrefix: c.MACPrefix,
-			Usable:    usable,
-		},
-		OS: osInfo{
-			ID:        c.OSID,
-			Arch:      c.ArchForOSInfo(),
-			BaseImage: c.BaseImage,
-			MemoryMB:  c.MemoryMB,
-			VCPUs:     c.VCPUs,
-			DiskGB:    c.DiskGB,
-		},
-		Gitea: giteaInfo{
-			Configured:    c.RunnerEnabled(),
-			URL:           c.GiteaURL,
-			Labels:        labels,
-			RunnerVersion: c.RunnerVersion,
-			Ephemeral:     c.RunnerEphemeral,
-			Sudo:          c.RunnerSudo,
-			JobScript:     c.JobEnabled(),
-		},
-		Storage: storageInfo{
-			Pool: c.StoragePool,
-			Dir:  c.StorageDir,
-		},
-		Controller: controllerInfo{
-			ReconcileInterval: c.ReconcileInterval.String(),
-			MaxLifetime:       c.MaxLifetime.String(),
-			ShutdownGrace:     c.ShutdownGrace.String(),
-		},
-	}
-}
-
-func (s *Server) listInstances() []instanceView {
-	instances := s.fleet.Instances()
-	views := make([]instanceView, 0, len(instances))
-	for _, inst := range instances {
-		views = append(views, s.toInstance(inst))
-	}
-	sort.Slice(views, func(i, j int) bool {
-		if views[i].CreatedAt.Equal(views[j].CreatedAt) {
-			return views[i].Name < views[j].Name
-		}
-		return views[i].CreatedAt.Before(views[j].CreatedAt)
-	})
-	return views
-}
-
-type queueEntry struct {
-	Position       int      `json:"position"`
-	JobID          int64    `json:"jobId"`
-	RunID          int64    `json:"runId,omitempty"`
-	Repo           string   `json:"repo,omitempty"`
-	Labels         []string `json:"labels"`
-	WaitingSeconds int64    `json:"waitingSeconds"`
-}
-
-func (s *Server) queue() []queueEntry {
-	pending := s.fleet.PendingJobs()
-	out := make([]queueEntry, 0, len(pending))
-	now := time.Now()
-	for index, job := range pending {
-		waiting := int64(0)
-		if !job.EnqueuedAt.IsZero() {
-			waiting = int64(now.Sub(job.EnqueuedAt).Seconds())
-			if waiting < 0 {
-				waiting = 0
-			}
-		}
-		out = append(out, queueEntry{
-			Position:       index + 1,
-			JobID:          job.ID,
-			RunID:          job.RunID,
-			Repo:           job.Repo,
-			Labels:         append([]string{}, job.Labels...),
-			WaitingSeconds: waiting,
-		})
-	}
-	return out
-}
-
-func (s *Server) toInstance(inst pool.Instance) instanceView {
-	state := vm.StateUnknown
-	if current, err := s.fleet.InstanceState(inst.Name); err == nil {
-		state = current
-	} else if errors.Is(err, vm.ErrDomainNotFound) {
-		state = vm.StateAbsent
-	}
-	age := int64(0)
-	if !inst.CreatedAt.IsZero() {
-		age = int64(time.Since(inst.CreatedAt).Seconds())
-		if age < 0 {
-			age = 0
-		}
-	}
-	return instanceView{
-		Name:        inst.Name,
-		State:       string(state),
-		IP:          inst.IP,
-		MAC:         inst.MAC,
-		PrefixLen:   inst.PrefixLen,
-		Gateway:     inst.Gateway,
-		OSID:        inst.OSID,
-		JobID:       inst.JobID,
-		RunID:       inst.RunID,
-		Repo:        inst.Repo,
-		ImageID:     inst.ImageID,
-		Profile:     inst.Profile,
-		Bridge:      inst.Bridge,
-		Network:     inst.Network,
-		DHCP:        inst.DHCP,
-		Labels:      append([]string{}, inst.Labels...),
-		VCPUs:       inst.VCPUs,
-		MemoryMB:    inst.MemoryMB,
-		DiskGB:      inst.DiskGB,
-		StoragePool: inst.Pool,
-		RootVolume:  inst.RootVolume,
-		SeedVolume:  inst.SeedVolume,
-		CreatedAt:   inst.CreatedAt,
-		AgeSeconds:  age,
-		Runner:      inst.Runner,
-	}
-}
-
-// ---------------------------------------------------------------------------
-// static UI
-// ---------------------------------------------------------------------------
 
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -812,7 +425,6 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		writePlaceholderUI(w, "the management UI has not been built")
 		return
 	}
-
 	clean := path.Clean("/" + r.URL.Path)
 	rel := strings.TrimPrefix(clean, "/")
 	target := filepath.Join(s.uiDir, filepath.FromSlash(rel))
@@ -824,8 +436,6 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		s.serveFile(w, r, target, rel)
 		return
 	}
-	// Next.js export with trailingSlash writes route/index.html.  Falling
-	// back to the single-page index also makes deep links work.
 	if info, err := os.Stat(target + ".html"); err == nil && !info.IsDir() {
 		s.serveFile(w, r, target+".html", rel+".html")
 		return
@@ -865,10 +475,6 @@ func writePlaceholderUI(w http.ResponseWriter, reason string) {
 <p>API は <code>/api/v1/overview</code> で利用できます。</p>
 </html>`, reason)
 }
-
-// ---------------------------------------------------------------------------
-// helpers
-// ---------------------------------------------------------------------------
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

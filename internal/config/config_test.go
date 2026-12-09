@@ -11,7 +11,7 @@ import (
 func clearEnv(t *testing.T) {
 	t.Helper()
 	names := []string{
-		"GAV_LIBVIRT_URI", "GAV_STATE_DIR", "GAV_CATALOG_FILE", "GAV_STORAGE_POOL", "GAV_STORAGE_DIR",
+		"GAV_LIBVIRT_URI", "GAV_STATE_DIR", "GAV_DB_FILE", "GAV_CATALOG_FILE", "GAV_IMAGE_CACHE_DIR", "GAV_STORAGE_POOL", "GAV_STORAGE_DIR",
 		"GAV_DOMAIN_PREFIX", "GAV_DOMAIN_TYPE", "GAV_OSINFO_DB", "GAV_OS_ID", "GAV_ARCH",
 		"GAV_BASE_IMAGE", "GAV_MEMORY_MB", "GAV_VCPUS", "GAV_DISK_GB",
 		"GAV_BRIDGE", "GAV_NETWORK", "GAV_DHCP", "GAV_IP_RANGE", "GAV_IP_CIDR", "GAV_IP_GATEWAY",
@@ -24,6 +24,7 @@ func clearEnv(t *testing.T) {
 		"GAV_RUNNER_EPHEMERAL", "GAV_RUNNER_INSECURE", "GAV_RUNNER_DISABLE_CACHE",
 		"GAV_RUNNER_EXTRA_ARGS", "GAV_RUNNER_WORK_DIR", "GAV_SSH_KEY_FILE",
 		"GAV_SSH_AUTHORIZED_KEYS", "GAV_JOB_SCRIPT", "GAV_LOG_LEVEL",
+		"GAV_WEBHOOK_ADDR", "GAV_WEBHOOK_URL", "GAV_GRPC_ADDR", "GAV_GRPC_TOKEN",
 	}
 	for _, name := range names {
 		t.Setenv(name, "")
@@ -86,6 +87,18 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.PoolSize != DefaultPoolSize {
 		t.Errorf("PoolSize = %d", cfg.PoolSize)
+	}
+	if cfg.ImageCacheDir != filepath.Join(cfg.StateDir, "images") {
+		t.Errorf("ImageCacheDir = %q", cfg.ImageCacheDir)
+	}
+	if cfg.DBFile != filepath.Join(cfg.StateDir, "controller.db") {
+		t.Errorf("DBFile = %q", cfg.DBFile)
+	}
+	if cfg.GRPCAddr != DefaultGRPCAddr {
+		t.Errorf("GRPCAddr = %q", cfg.GRPCAddr)
+	}
+	if cfg.WebhookAddr != DefaultWebhookAddr {
+		t.Errorf("WebhookAddr = %q", cfg.WebhookAddr)
 	}
 	if cfg.ReconcileInterval != 5*time.Second {
 		t.Errorf("ReconcileInterval = %s", cfg.ReconcileInterval)

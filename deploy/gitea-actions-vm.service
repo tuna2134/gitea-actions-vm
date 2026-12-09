@@ -11,13 +11,12 @@ User=gitea-actions-vm
 Group=libvirt
 EnvironmentFile=/etc/gitea-actions-vm/env
 ExecStart=/usr/local/bin/gitea-actions-vm run
-# Management UI instead of the headless controller: replace the line above
-# with `ExecStart=/usr/local/bin/gitea-actions-vm serve` and add
-# Environment=GAV_HTTP_ADDR=127.0.0.1:8080
-# Environment=GAV_UI_DIR=/usr/share/gitea-actions-vm/ui
+# This unit is the controller: it owns controller.db, the webhook listener and
+# the controller gRPC API (GAV_GRPC_ADDR).  Start the management UI separately
+# with gitea-actions-vm-web.service.
 Restart=on-failure
 RestartSec=10s
-# The controller keeps its state (state.json) here.
+# The controller keeps its bbolt database (controller.db) here.
 StateDirectory=gitea-actions-vm
 StateDirectoryMode=0700
 # Existing VMs are left running on stop so their jobs can finish; the next

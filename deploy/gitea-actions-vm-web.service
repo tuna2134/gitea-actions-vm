@@ -1,0 +1,23 @@
+[Unit]
+Description=gitea-actions-vm management API and web UI
+Documentation=https://github.com/tuna2134/gitea-actions-vm
+After=gitea-actions-vm.service network-online.target
+Wants=gitea-actions-vm.service network-online.target
+
+[Service]
+Type=simple
+User=gitea-actions-vm
+Group=gitea-actions-vm
+EnvironmentFile=/etc/gitea-actions-vm/env
+Environment=GAV_HTTP_ADDR=127.0.0.1:8080
+Environment=GAV_UI_DIR=/usr/share/gitea-actions-vm/ui
+ExecStart=/usr/local/bin/gitea-actions-vm serve
+Restart=on-failure
+RestartSec=10s
+# The web tier never opens controller.db; it connects to the controller over
+# gRPC (GAV_GRPC_ADDR / GAV_GRPC_TOKEN).
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

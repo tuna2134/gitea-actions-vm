@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"gitea-actions-vm/internal/boltstore"
 	"gitea-actions-vm/internal/catalog"
 	"gitea-actions-vm/internal/cloudinit"
 	"gitea-actions-vm/internal/config"
+	"gitea-actions-vm/internal/imagefetch"
 	"gitea-actions-vm/internal/ipam"
 	"gitea-actions-vm/internal/osdb"
 	"gitea-actions-vm/internal/seed"
@@ -32,10 +36,12 @@ type Manager struct {
 	cfg    *config.Config
 	logger *slog.Logger
 
-	store   *Store
-	backend *vm.Backend
-	alloc   *ipam.Allocator
-	catalog *catalog.Store
+	store        *Store
+	bolt         *boltstore.Store
+	backend      *vm.Backend
+	alloc        *ipam.Allocator
+	catalog      *catalog.Store
+	imageFetcher *imagefetch.Fetcher
 
 	mu         sync.Mutex
 	storage    *storage.Manager
@@ -62,29 +68,36 @@ func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 			return nil, fmt.Errorf("IP configuration: %w", err)
 		}
 	}
-	store, err := OpenStore(cfg.StateDir)
+	bolt, err := boltstore.Open(cfg.DBFile)
 	if err != nil {
+		return nil, err
+	}
+	store, err := OpenStoreBolt(bolt, filepath.Join(cfg.StateDir, "state.json"))
+	if err != nil {
+		bolt.Close()
+		return nil, err
+	}
+	fallback := catalog.DefaultFromConfig(cfg)
+	cat, err := catalog.OpenBolt(bolt, cfg.CatalogFile, &fallback)
+	if err != nil {
+		bolt.Close()
 		return nil, err
 	}
 	backend, err := vm.Connect(cfg.LibvirtURI)
 	if err != nil {
-		return nil, err
-	}
-
-	fallback := catalog.DefaultFromConfig(cfg)
-	cat, err := catalog.Open(cfg.CatalogFile, &fallback)
-	if err != nil {
-		backend.Close()
+		bolt.Close()
 		return nil, err
 	}
 
 	return &Manager{
-		cfg:     cfg,
-		logger:  logger,
-		store:   store,
-		backend: backend,
-		alloc:   alloc,
-		catalog: cat,
+		cfg:          cfg,
+		logger:       logger,
+		store:        store,
+		bolt:         bolt,
+		backend:      backend,
+		alloc:        alloc,
+		catalog:      cat,
+		imageFetcher: imagefetch.New(cfg.ImageCacheDir),
 	}, nil
 }
 
@@ -108,14 +121,43 @@ func runnerFromConfig(cfg *config.Config) *cloudinit.Runner {
 	}
 }
 
+// Gitea returns the effective Gitea connection settings: catalog values
+// (managed by the UI) override the environment fallback field by field.
+func (m *Manager) Gitea() catalog.Gitea {
+	g := m.catalog.Snapshot().Gitea
+	if g.URL == "" {
+		g.URL = m.cfg.GiteaURL
+	}
+	if g.RegistrationToken == "" {
+		g.RegistrationToken = m.cfg.RegistrationToken
+	}
+	if g.WebhookSecret == "" {
+		g.WebhookSecret = m.cfg.GiteaWebhookSecret
+	}
+	return g
+}
+
+// GiteaConfigured reports whether a VM can register a Gitea runner.
+func (m *Manager) GiteaConfigured() bool {
+	g := m.Gitea()
+	return g.URL != "" && g.RegistrationToken != ""
+}
+
 // runnerFor builds the in-guest runner description for a profile's labels.
 // It returns nil when the VM should stay idle (no Gitea configured, no
 // labels, or job-script mode).
 func (m *Manager) runnerFor(labels []string) *cloudinit.Runner {
-	if !m.cfg.RunnerEnabled() || m.cfg.JobEnabled() || len(labels) == 0 {
+	if m.cfg.JobEnabled() || len(labels) == 0 {
 		return nil
 	}
-	runner := runnerFromConfig(m.cfg)
+	g := m.Gitea()
+	if g.URL == "" || g.RegistrationToken == "" {
+		return nil
+	}
+	cfg := *m.cfg
+	cfg.GiteaURL = g.URL
+	cfg.RegistrationToken = g.RegistrationToken
+	runner := runnerFromConfig(&cfg)
 	runner.Labels = append([]string(nil), labels...)
 	return runner
 }
@@ -132,6 +174,10 @@ func (m *Manager) Close() {
 		m.backend.Close()
 		m.backend = nil
 	}
+	if m.bolt != nil {
+		_ = m.bolt.Close()
+		m.bolt = nil
+	}
 }
 
 // Store exposes the state store for read-only commands.
@@ -139,6 +185,15 @@ func (m *Manager) Store() *Store { return m.store }
 
 // Allocator exposes the IP pool for diagnostics.
 func (m *Manager) Allocator() *ipam.Allocator { return m.alloc }
+
+// UsableIPs returns the size of the global static IP pool (0 for DHCP-only
+// configurations).
+func (m *Manager) UsableIPs() int {
+	if m.alloc == nil {
+		return 0
+	}
+	return m.alloc.Usable()
+}
 
 // Catalog exposes the image/profile catalog.
 func (m *Manager) Catalog() *catalog.Store { return m.catalog }
@@ -149,6 +204,33 @@ func (m *Manager) Prepare() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.prepareLocked()
+}
+
+func (m *Manager) ensureImageLocked(ctx context.Context, image catalog.Image) (catalog.Image, error) {
+	if image.Path != "" && fileExists(image.Path) {
+		return image, nil
+	}
+	if image.URL == "" {
+		return image, fmt.Errorf("image %q: path %q is missing and no url is configured", image.ID, image.Path)
+	}
+	if m.imageFetcher == nil {
+		return image, errors.New("image cache is not configured")
+	}
+	path, err := m.imageFetcher.Download(ctx, image.URL)
+	if err != nil {
+		return image, fmt.Errorf("image %q: %w", image.ID, err)
+	}
+	image.Path = path
+	if err := m.catalog.UpsertImage(image); err != nil {
+		return image, fmt.Errorf("image %q: saving downloaded path: %w", image.ID, err)
+	}
+	m.logger.Info("downloaded catalog image", "image", image.ID, "url", image.URL, "path", path)
+	return image, nil
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func (m *Manager) prepareLocked() error {
@@ -164,6 +246,10 @@ func (m *Manager) prepareLocked() error {
 	}
 	cat := m.catalog.Snapshot()
 	for _, image := range cat.Images {
+		image, err = m.ensureImageLocked(context.Background(), image)
+		if err != nil {
+			return err
+		}
 		if _, err := db.Lookup(image.OSID); err != nil {
 			return fmt.Errorf("image %q: OS %q not found in osinfo database %s: %w", image.ID, image.OSID, path, err)
 		}
@@ -271,6 +357,10 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	image, ok := cat.Image(profile.ImageID)
 	if !ok {
 		return Instance{}, fmt.Errorf("profile %q references unknown image %q", profile.Name, profile.ImageID)
+	}
+	image, err := m.ensureImageLocked(ctx, image)
+	if err != nil {
+		return Instance{}, err
 	}
 
 	name, err := m.uniqueName()

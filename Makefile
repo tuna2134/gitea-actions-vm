@@ -38,5 +38,8 @@ ui-dev:
 	cd ui && NEXT_PUBLIC_API_BASE=http://127.0.0.1:8080 npm run dev
 
 # Controller + management API/UI in one process.
+controller: build
+	./$(BIN) run
+
 serve: build
 	./$(BIN) serve

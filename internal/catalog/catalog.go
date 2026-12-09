@@ -12,12 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 
+	"gitea-actions-vm/internal/boltstore"
 	"gitea-actions-vm/internal/config"
 	"gitea-actions-vm/internal/ipam"
 )
@@ -50,7 +52,10 @@ var (
 type Image struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Path is the local qcow2 path.  It may be empty when URL is set; the
+	// controller downloads the image into its cache and fills Path in.
 	Path string `json:"path"`
+	URL  string `json:"url,omitempty"`
 	OSID string `json:"osId"`
 	Arch string `json:"arch"`
 	// Packages are installed by cloud-init before the runner starts.  They
@@ -83,11 +88,20 @@ type Profile struct {
 	PoolSize  int      `json:"poolSize"`
 }
 
+// Gitea holds the controller-wide Gitea connection settings.  Secrets are
+// stored in the catalog file (mode 0600) and never returned by the API.
+type Gitea struct {
+	URL               string `json:"url,omitempty"`
+	RegistrationToken string `json:"registrationToken,omitempty"`
+	WebhookSecret     string `json:"webhookSecret,omitempty"`
+}
+
 // Catalog is the on-disk document.
 type Catalog struct {
 	Version  int       `json:"version"`
 	Mode     string    `json:"mode,omitempty"`
 	MaxVMs   int       `json:"maxVms,omitempty"`
+	Gitea    Gitea     `json:"gitea,omitempty"`
 	Images   []Image   `json:"images"`
 	Profiles []Profile `json:"profiles"`
 }
@@ -99,6 +113,11 @@ func DefaultFromConfig(cfg *config.Config) Catalog {
 		Version: Version,
 		Mode:    cfg.PoolMode,
 		MaxVMs:  cfg.MaxVMs,
+		Gitea: Gitea{
+			URL:               cfg.GiteaURL,
+			RegistrationToken: cfg.RegistrationToken,
+			WebhookSecret:     cfg.GiteaWebhookSecret,
+		},
 	}
 	// The UI can create the first image/profile.  GAV_BASE_IMAGE only seeds a
 	// default catalog for CLI-only installations.
@@ -208,6 +227,15 @@ func (c *Catalog) Validate() error {
 	if c.MaxVMs < 0 {
 		return fmt.Errorf("maxVms must not be negative")
 	}
+	c.Gitea.URL = strings.TrimRight(strings.TrimSpace(c.Gitea.URL), "/")
+	c.Gitea.RegistrationToken = strings.TrimSpace(c.Gitea.RegistrationToken)
+	c.Gitea.WebhookSecret = strings.TrimSpace(c.Gitea.WebhookSecret)
+	if c.Gitea.URL != "" {
+		parsed, err := url.Parse(c.Gitea.URL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("gitea url %q must be an absolute http(s) URL", c.Gitea.URL)
+		}
+	}
 
 	seenImages := map[string]struct{}{}
 	for i := range c.Images {
@@ -215,6 +243,7 @@ func (c *Catalog) Validate() error {
 		image.ID = strings.TrimSpace(image.ID)
 		image.Name = strings.TrimSpace(image.Name)
 		image.Path = strings.TrimSpace(image.Path)
+		image.URL = strings.TrimSpace(image.URL)
 		image.OSID = strings.TrimSpace(image.OSID)
 		image.Arch = strings.TrimSpace(image.Arch)
 		if image.Arch == "" {
@@ -230,7 +259,16 @@ func (c *Catalog) Validate() error {
 			return fmt.Errorf("duplicate image id %q", image.ID)
 		}
 		seenImages[image.ID] = struct{}{}
-		if image.Path == "" || !filepath.IsAbs(image.Path) {
+		if image.URL != "" {
+			parsed, err := url.Parse(image.URL)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				return fmt.Errorf("image %q: url must be an absolute http(s) URL", image.ID)
+			}
+		}
+		if image.Path == "" && image.URL == "" {
+			return fmt.Errorf("image %q: path or url is required", image.ID)
+		}
+		if image.Path != "" && !filepath.IsAbs(image.Path) {
 			return fmt.Errorf("image %q: path must be an absolute path", image.ID)
 		}
 		if image.OSID == "" {
@@ -318,8 +356,55 @@ func (c Catalog) Profile(name string) (Profile, bool) {
 // Store owns the catalog file.
 type Store struct {
 	path string
+	bolt *boltstore.Store
 	mu   sync.Mutex
 	cat  Catalog
+}
+
+// OpenBolt loads the catalog from the controller's bbolt database.  If the
+// bucket is empty, the legacy JSON file is imported (when present), otherwise
+// fallback is used.  A nil fallback with no legacy file is an error.
+func OpenBolt(store *boltstore.Store, legacyPath string, fallback *Catalog) (*Store, error) {
+	if store == nil {
+		return nil, errors.New("catalog: nil bolt store")
+	}
+	data, err := store.LoadCatalog()
+	if err != nil {
+		return nil, fmt.Errorf("catalog: loading from controller database: %w", err)
+	}
+	cat := Catalog{}
+	switch {
+	case data != nil:
+		if err := json.Unmarshal(data, &cat); err != nil {
+			return nil, fmt.Errorf("catalog: parsing controller database: %w", err)
+		}
+	case legacyPath != "":
+		if legacy, err := os.ReadFile(legacyPath); err == nil {
+			if err := json.Unmarshal(legacy, &cat); err != nil {
+				return nil, fmt.Errorf("catalog: parsing legacy %s: %w", legacyPath, err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("catalog: reading legacy %s: %w", legacyPath, err)
+		} else if fallback == nil {
+			return nil, errors.New("catalog: no catalog in controller database")
+		} else {
+			cat = clone(*fallback)
+		}
+	case fallback == nil:
+		return nil, errors.New("catalog: no catalog in controller database")
+	default:
+		cat = clone(*fallback)
+	}
+	if err := cat.Validate(); err != nil {
+		return nil, err
+	}
+	out := &Store{path: legacyPath, bolt: store, cat: cat}
+	if data == nil {
+		if err := out.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // Open loads the catalog at path, creating it from fallback when the file does
@@ -478,6 +563,22 @@ func (s *Store) DeleteImage(id string) error {
 	return nil
 }
 
+// UpdateGitea replaces the controller-wide Gitea settings.
+func (s *Store) UpdateGitea(gitea Gitea) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := clone(s.cat)
+	next.Gitea = gitea
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := s.saveLockedValue(next); err != nil {
+		return err
+	}
+	s.cat = next
+	return nil
+}
+
 // UpdateSettings replaces the scheduling settings.
 func (s *Store) UpdateSettings(mode string, maxVMs int) error {
 	s.mu.Lock()
@@ -523,6 +624,16 @@ func (s *Store) DeleteProfile(name string) error {
 }
 
 func (s *Store) saveLockedValue(next Catalog) error {
+	if s.bolt != nil {
+		data, err := json.Marshal(next)
+		if err != nil {
+			return fmt.Errorf("catalog: encoding: %w", err)
+		}
+		if err := s.bolt.SaveCatalog(data); err != nil {
+			return fmt.Errorf("catalog: saving to controller database: %w", err)
+		}
+		return nil
+	}
 	data, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return fmt.Errorf("catalog: encoding: %w", err)
@@ -590,7 +701,7 @@ func cloneStrings(in []string) []string {
 }
 
 func clone(c Catalog) Catalog {
-	out := Catalog{Version: c.Version, Mode: c.Mode, MaxVMs: c.MaxVMs}
+	out := Catalog{Version: c.Version, Mode: c.Mode, MaxVMs: c.MaxVMs, Gitea: c.Gitea}
 	out.Images = make([]Image, len(c.Images))
 	for i := range c.Images {
 		image := c.Images[i]

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"gitea-actions-vm/internal/boltstore"
 	"gitea-actions-vm/internal/config"
 )
 
@@ -338,5 +339,83 @@ func TestProfileIPSettings(t *testing.T) {
 	bad.Profiles[0].IPGateway = "10.20.0.1"
 	if err := bad.Validate(); err == nil {
 		t.Fatal("accepted DHCP with static IP settings")
+	}
+}
+
+func TestGiteaSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	cfg := testConfig()
+	cfg.GiteaURL = ""
+	cfg.RegistrationToken = ""
+	cfg.GiteaWebhookSecret = ""
+	store, err := Open(path, ptr(DefaultFromConfig(cfg)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitea := Gitea{
+		URL:               "https://gitea.example.com/",
+		RegistrationToken: " token ",
+		WebhookSecret:     " secret ",
+	}
+	if err := store.UpdateGitea(gitea); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.Snapshot().Gitea
+	if got.URL != "https://gitea.example.com" || got.RegistrationToken != "token" || got.WebhookSecret != "secret" {
+		t.Fatalf("gitea = %+v", got)
+	}
+	if err := store.UpdateGitea(Gitea{URL: "not a url"}); err == nil {
+		t.Fatal("accepted an invalid Gitea URL")
+	}
+}
+
+func TestImageURL(t *testing.T) {
+	cat := DefaultFromConfig(testConfig())
+	cat.Images[0].Path = ""
+	cat.Images[0].URL = "https://example.com/ubuntu.qcow2"
+	if err := cat.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cat.Images[0].URL = "file:///etc/passwd"
+	if err := cat.Validate(); err == nil {
+		t.Fatal("accepted a non-http image URL")
+	}
+	cat.Images[0].URL = ""
+	if err := cat.Validate(); err == nil {
+		t.Fatal("accepted an image with neither path nor URL")
+	}
+}
+
+func TestOpenBoltImportsLegacyJSON(t *testing.T) {
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "catalog.json")
+	if _, err := Open(legacy, ptr(DefaultFromConfig(testConfig()))); err != nil {
+		t.Fatal(err)
+	}
+	db, err := boltstore.Open(filepath.Join(dir, "controller.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := OpenBolt(db, legacy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.Snapshot().Profiles) != 1 {
+		t.Fatalf("catalog = %+v", store.Snapshot())
+	}
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenBolt(db, legacy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.Snapshot().Images) != 1 {
+		t.Fatalf("catalog after removing legacy = %+v", reopened.Snapshot())
 	}
 }

@@ -8,12 +8,12 @@ import (
 
 	"gitea-actions-vm/internal/api"
 	"gitea-actions-vm/internal/config"
-	"gitea-actions-vm/internal/pool"
+	"gitea-actions-vm/internal/control"
 )
 
-// cmdServe runs the pool controller and the management HTTP API/UI in one
-// process.  The API is bound to 127.0.0.1 by default because it can create
-// and destroy VMs.
+// cmdServe runs the management API/UI only.  The controller (and the bbolt
+// database it owns) is a separate process started with `gitea-actions-vm run`;
+// this server is a gRPC client of that controller.
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -40,28 +40,25 @@ func cmdServe(args []string) error {
 	if cfg.UIDir == "" {
 		cfg.UIDir = config.DefaultUIDir
 	}
+	if cfg.GRPCToken == "" {
+		logger.Warn("GAV_GRPC_TOKEN is empty; the controller gRPC API should only be reachable on loopback")
+	}
 
-	manager, err := pool.New(cfg, logger)
+	client, err := control.Dial(cfg)
 	if err != nil {
 		return err
 	}
-	defer manager.Close()
+	defer client.Close()
 
 	server, err := api.New(api.Options{
-		Fleet:         manager,
-		Config:        cfg,
-		Catalog:       manager.Catalog(),
-		Logger:        logger,
-		Version:       version,
-		Token:         cfg.HTTPToken,
-		WebhookSecret: cfg.GiteaWebhookSecret,
-		UIDir:         cfg.UIDir,
+		Backend: client,
+		Logger:  logger,
+		Version: version,
+		Token:   cfg.HTTPToken,
+		UIDir:   cfg.UIDir,
 	})
 	if err != nil {
 		return err
-	}
-	if cfg.GiteaWebhookSecret == "" {
-		logger.Warn("GAV_GITEA_WEBHOOK_SECRET is empty; the Gitea webhook endpoint accepts unsigned requests (loopback only is recommended)")
 	}
 	if !api.ListenAddressIsLocal(cfg.HTTPAddr) && cfg.HTTPToken == "" {
 		logger.Warn("management API is not bound to loopback and GAV_HTTP_TOKEN is unset; anyone who can reach it can create and destroy VMs",
@@ -73,8 +70,6 @@ func cmdServe(args []string) error {
 
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- server.ListenAndServe(ctx, cfg.HTTPAddr) }()
-	runErr := make(chan error, 1)
-	go func() { runErr <- manager.Run(ctx) }()
 
 	select {
 	case err := <-serverErr:
@@ -83,9 +78,6 @@ func cmdServe(args []string) error {
 			return err
 		}
 		return nil
-	case err := <-runErr:
-		stop()
-		return err
 	case <-ctx.Done():
 		return nil
 	}

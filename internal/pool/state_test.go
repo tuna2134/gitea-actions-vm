@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gitea-actions-vm/internal/boltstore"
 )
 
 func TestStorePersistsInstances(t *testing.T) {
@@ -131,5 +133,28 @@ func TestStorePendingQueue(t *testing.T) {
 	}
 	if got := reloaded.Pending(); len(got) != 1 || got[0].ID != 2 {
 		t.Fatalf("pending after remove = %+v", got)
+	}
+}
+
+func TestOpenStoreBoltImportsLegacyJSON(t *testing.T) {
+	dir := t.TempDir()
+	legacy, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Add(Instance{Name: "gav-a", IP: "10.0.0.10", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := boltstore.Open(filepath.Join(dir, "controller.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := OpenStoreBolt(db, filepath.Join(dir, stateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Get("gav-a"); !ok {
+		t.Fatal("legacy instance was not imported")
 	}
 }

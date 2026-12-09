@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -55,19 +57,23 @@ const (
 	DefaultPoolMode          = "on-demand"
 	DefaultMaxVMs            = 10
 	DefaultHTTPAddr          = "127.0.0.1:8080"
+	DefaultWebhookAddr       = "127.0.0.1:8081"
+	DefaultGRPCAddr          = "127.0.0.1:9090"
 	DefaultUIDir             = "ui/out"
 )
 
 // Config is the fully parsed and validated runtime configuration.
 type Config struct {
 	// libvirt connection and storage.
-	LibvirtURI   string
-	StateDir     string
-	CatalogFile  string
-	StoragePool  string
-	StorageDir   string
-	DomainPrefix string
-	DomainType   string
+	LibvirtURI    string
+	StateDir      string
+	DBFile        string
+	CatalogFile   string
+	ImageCacheDir string
+	StoragePool   string
+	StorageDir    string
+	DomainPrefix  string
+	DomainType    string
 	// Guest profile.
 	OSInfoDB  string
 	OSID      string
@@ -126,9 +132,13 @@ type Config struct {
 	RunnerInsecure     bool
 	RunnerWorkDir      string
 	// Management UI / HTTP API (serve command).
-	HTTPAddr  string
-	UIDir     string
-	HTTPToken string
+	HTTPAddr         string
+	UIDir            string
+	HTTPToken        string
+	WebhookAddr      string
+	WebhookPublicURL string
+	GRPCAddr         string
+	GRPCToken        string
 
 	// CloudInitPackages are installed by cloud-init before the runner starts.
 	CloudInitPackages      []string
@@ -149,7 +159,9 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		LibvirtURI:         envString("GAV_LIBVIRT_URI", DefaultLibvirtURI),
 		StateDir:           envString("GAV_STATE_DIR", DefaultStateDir),
+		DBFile:             strings.TrimSpace(os.Getenv("GAV_DB_FILE")),
 		CatalogFile:        strings.TrimSpace(os.Getenv("GAV_CATALOG_FILE")),
+		ImageCacheDir:      strings.TrimSpace(os.Getenv("GAV_IMAGE_CACHE_DIR")),
 		StoragePool:        envString("GAV_STORAGE_POOL", DefaultStoragePool),
 		StorageDir:         envString("GAV_STORAGE_DIR", DefaultStorageDir),
 		DomainPrefix:       envString("GAV_DOMAIN_PREFIX", DefaultDomainPrefix),
@@ -183,6 +195,10 @@ func Load() (*Config, error) {
 		HTTPAddr:           strings.TrimSpace(os.Getenv("GAV_HTTP_ADDR")),
 		UIDir:              envString("GAV_UI_DIR", DefaultUIDir),
 		HTTPToken:          strings.TrimSpace(os.Getenv("GAV_HTTP_TOKEN")),
+		WebhookAddr:        envString("GAV_WEBHOOK_ADDR", DefaultWebhookAddr),
+		WebhookPublicURL:   strings.TrimSpace(os.Getenv("GAV_WEBHOOK_URL")),
+		GRPCAddr:           envString("GAV_GRPC_ADDR", DefaultGRPCAddr),
+		GRPCToken:          strings.TrimSpace(os.Getenv("GAV_GRPC_TOKEN")),
 	}
 
 	if raw, ok := os.LookupEnv("GAV_CLOUD_INIT_PACKAGES"); ok {
@@ -274,10 +290,20 @@ func Load() (*Config, error) {
 func (c *Config) normalise() {
 	c.LibvirtURI = strings.TrimSpace(c.LibvirtURI)
 	c.StateDir = filepath.Clean(c.StateDir)
+	if c.DBFile == "" {
+		c.DBFile = filepath.Join(c.StateDir, "controller.db")
+	} else {
+		c.DBFile = filepath.Clean(c.DBFile)
+	}
 	if c.CatalogFile == "" {
 		c.CatalogFile = filepath.Join(c.StateDir, "catalog.json")
 	} else {
 		c.CatalogFile = filepath.Clean(c.CatalogFile)
+	}
+	if c.ImageCacheDir == "" {
+		c.ImageCacheDir = filepath.Join(c.StateDir, "images")
+	} else {
+		c.ImageCacheDir = filepath.Clean(c.ImageCacheDir)
 	}
 	c.StorageDir = filepath.Clean(c.StorageDir)
 	c.DomainPrefix = strings.ToLower(strings.TrimSpace(c.DomainPrefix))
@@ -358,6 +384,23 @@ func (c *Config) validate() error {
 		}
 	}
 
+	if c.WebhookAddr != "" {
+		if _, _, err := net.SplitHostPort(c.WebhookAddr); err != nil {
+			bad("GAV_WEBHOOK_ADDR must be host:port: %v", err)
+		}
+	}
+	if c.GRPCAddr != "" {
+		if _, _, err := net.SplitHostPort(c.GRPCAddr); err != nil {
+			bad("GAV_GRPC_ADDR must be host:port: %v", err)
+		}
+	}
+	if c.WebhookPublicURL != "" {
+		u, err := url.Parse(c.WebhookPublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			bad("GAV_WEBHOOK_URL must be an absolute http(s) URL")
+		}
+	}
+
 	if c.RunnerEnabled() {
 		if c.GiteaURL == "" {
 			bad("GAV_RUNNER_REGISTRATION_TOKEN is set but GAV_GITEA_URL is empty")
@@ -416,6 +459,25 @@ func (c *Config) DNS() []string {
 }
 
 // NetworkDescription is a human readable NIC description for logs.
+// WebhookURL returns the URL Gitea should call for workflow_job events.
+func (c *Config) WebhookURL() string {
+	if c.WebhookPublicURL != "" {
+		return c.WebhookPublicURL
+	}
+	if c.WebhookAddr == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(c.WebhookAddr)
+	if err != nil {
+		return ""
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/webhook"
+}
+
 func (c *Config) NetworkDescription() string {
 	if c.Bridge != "" {
 		return "bridge " + c.Bridge
