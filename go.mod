@@ -2,7 +2,7 @@ module gitea-actions-vm
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.27.5
 
 require (
 	github.com/diskfs/go-diskfs v1.9.5
