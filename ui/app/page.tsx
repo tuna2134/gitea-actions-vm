@@ -977,6 +977,10 @@ export default function Page() {
                         onChange={(event) => setGiteaDraft({ ...giteaDraft, registrationToken: event.target.value })}
                         {...inputStyle}
                       />
+                      <Field.HelperText color={faint} fontSize="xs">
+                        リポジトリ／組織／インスタンス全体の登録トークンを使用できます。
+                        System Webhook と組み合わせると全リポジトリを扱えます。
+                      </Field.HelperText>
                     </Field.Root>
                     <Field.Root>
                       <FieldLabel>Webhook シークレット</FieldLabel>

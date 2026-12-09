@@ -157,6 +157,8 @@ ubuntu-24.04-large  → 4 vCPU / 8 GiB / 40 GiB
 
 ## 5. Gitea 連携と webhook を設定する
 
+Gitea 側の画面と UI 側の対応表は [gitea-integration.md](gitea-integration.md) を参照してください。
+
 管理画面の「概要」→「Gitea 連携」で以下を設定します。
 
 ![Gitea 連携](management-ui-gitea.png)
@@ -187,7 +189,7 @@ Gitea から `127.0.0.1` などの内部アドレスへ配信する場合は、G
 `app.ini` に以下を追加して再起動します（SSRF 保護の許可リスト）。
 
 ```ini
-[webhook]
+[security]
 ALLOWED_HOST_LIST = 127.0.0.1,192.168.122.1
 ```
 

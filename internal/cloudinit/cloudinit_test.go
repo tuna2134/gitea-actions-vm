@@ -330,3 +330,25 @@ func TestNetworkConfigDHCP(t *testing.T) {
 		t.Errorf("DHCP config contains static address/route:\n%s", data)
 	}
 }
+
+func TestUserDataUsesHomedirKey(t *testing.T) {
+	data, err := testOptions().UserData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Users []map[string]any `yaml:"users"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Users) != 1 {
+		t.Fatalf("users = %+v", doc.Users)
+	}
+	if _, ok := doc.Users[0]["homedir"]; !ok {
+		t.Fatalf("user has no homedir: %+v", doc.Users[0])
+	}
+	if _, ok := doc.Users[0]["home"]; ok {
+		t.Fatalf("user still has the invalid 'home' key: %+v", doc.Users[0])
+	}
+}

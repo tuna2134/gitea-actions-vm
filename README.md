@@ -44,6 +44,8 @@ cloud-init の NoCloud シードは
 
 > スクリーンショット付きのセットアップ・操作用ガイドは
 > [docs/usage.md](docs/usage.md) を参照してください。
+> Gitea 側（ランナートークン・webhook）と UI 側の対応は
+> [docs/gitea-integration.md](docs/gitea-integration.md) にまとめています。
 - **ephemeral runner**（`register --ephemeral`）を使うため、1 台の VM は
   1 ジョブしか受信しません。ジョブ割り当て時にランナー資格情報は失効します。
 - **IP レンジ・DHCP・ブリッジ**をラベル（プロファイル）ごとに UI で指定できます
@@ -418,6 +420,10 @@ $ gitea-actions-vm env              # 実効設定（トークンはマスク）
 
 ## Gitea webhook の設定（オンデマンドモード）
 
+リポジトリ／組織／インスタンス全体のどのスコープでも設定できます。
+インスタンス全体（System Webhook）の手順とスクリーンショットは
+[docs/gitea-integration.md](docs/gitea-integration.md) を参照してください。
+
 `GAV_POOL_MODE=on-demand` では、Gitea の `workflow_job` webhook が VM 作成の
 トリガーになります。Gitea の **システム / 組織 / リポジトリ** いずれかの
 Webhook に以下を登録してください。
@@ -439,8 +445,8 @@ Gitea の Webhook 設定で「Workflow Job」イベントを有効にしてく�
 
 署名は `X-Gitea-Signature`（HMAC-SHA256）で検証します。Gitea から
 `127.0.0.1` などの内部アドレスへ配信する場合、Gitea 側の
-`[webhook] ALLOWED_HOST_LIST` にそのアドレスを追加する必要があります
-（Gitea の SSRF 保護）。
+`[security] ALLOWED_HOST_LIST`（Gitea 28 以降。旧版は `[webhook]`）に
+そのアドレスを追加する必要があります（Gitea の SSRF 保護）。
 
 webhook は管理 API ではなく **controller（`gitea-actions-vm run`）** が
 専用ポートで待ち受けます。`serve` は webhook を受けません。

@@ -365,7 +365,7 @@ type cloudConfig struct {
 
 type cloudUser struct {
 	Name              string   `yaml:"name"`
-	Home              string   `yaml:"home,omitempty"`
+	Home              string   `yaml:"homedir,omitempty"`
 	Gecos             string   `yaml:"gecos,omitempty"`
 	Groups            []string `yaml:"groups,omitempty"`
 	Shell             string   `yaml:"shell,omitempty"`
