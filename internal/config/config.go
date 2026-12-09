@@ -647,6 +647,12 @@ func defaultArch() string {
 	return runtime.GOARCH
 }
 
+// DefaultRunnerDownloadURL returns the official gitea-runner asset URL for a
+// guest architecture.
+func DefaultRunnerDownloadURL(version, arch string) (string, error) {
+	return defaultRunnerDownloadURL(version, arch)
+}
+
 func defaultRunnerDownloadURL(version, arch string) (string, error) {
 	version = strings.TrimSpace(version)
 	if version == "" {

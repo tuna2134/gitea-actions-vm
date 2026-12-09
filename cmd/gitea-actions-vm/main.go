@@ -554,7 +554,7 @@ func cmdRender(args []string) error {
 	if *only == "seed" || *only == "all" {
 		var runner *cloudinit.Runner
 		if cfg.GiteaURL != "" && cfg.RegistrationToken != "" && !cfg.JobEnabled() && len(profile.Labels) > 0 {
-			runner = pool.RunnerFromConfig(cfg)
+			runner = pool.RunnerFromConfig(cfg, image.Arch)
 			runner.Labels = append([]string{}, profile.Labels...)
 		}
 		if runner != nil && !*showSecrets {

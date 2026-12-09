@@ -368,7 +368,7 @@ MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 
 | `GAV_RUNNER_REGISTRATION_TOKEN` | （空） | 登録トークンのフォールバック。UI 設定が優先。`GITEA_RUNNER_REGISTRATION_TOKEN` も可 |
 | `GAV_RUNNER_LABELS` | （空） | 初期 `default` プロファイルのラベルのみ。UI 使用時は不要 |
 | `GAV_RUNNER_VERSION` | `5.2.0` | gitea-runner のバージョン（ダウンロード URL に使用） |
-| `GAV_RUNNER_DOWNLOAD_URL` | 自動生成 | バイナリの URL を明示指定 |
+| `GAV_RUNNER_DOWNLOAD_URL` | 自動生成 | バイナリの URL を明示指定。UI 管理の Gitea 設定でもバージョン／ゲスト arch から自動生成 |
 | `GAV_RUNNER_SHA256` | （空） | ダウンロードしたバイナリの SHA-256（検証する場合） |
 | `GAV_RUNNER_BINARY` | `gitea-runner` | ゲスト内の実行ファイル名 |
 | `GAV_RUNNER_INSTALL_DIR` | `/usr/local/bin` | インストール先 |
@@ -494,6 +494,7 @@ content fingerprint 付きの libvirt ボリュームとして一度だけアッ
 `追加パッケージ` は OS ごとに名前が異なるライブラリ（`git`・`nodejs`・
 ディストリ固有の `-dev` パッケージなど）をイメージ単位で指定するためのものです。
 空欄の場合は `GAV_CLOUD_INIT_PACKAGES`（既定 `git,nodejs`）が使われます。
+`node.js` / `node-js` は Debian/Ubuntu の `nodejs` に正規化されます。
 指定したパッケージは cloud-init の `packages:` として VM 起動時に apt で導入されます
 （エアギャップ環境ではイメージに同梱し、空欄 + `GAV_CLOUD_INIT_PACKAGES=` にしてください）。
 

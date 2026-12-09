@@ -101,13 +101,21 @@ func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 	}, nil
 }
 
-func runnerFromConfig(cfg *config.Config) *cloudinit.Runner {
+func runnerFromConfig(cfg *config.Config, arch string) *cloudinit.Runner {
+	downloadURL := cfg.RunnerDownloadURL
+	if downloadURL == "" {
+		// The UI-managed Gitea settings do not populate the environment-backed
+		// cfg.RunnerDownloadURL, so derive it from the guest architecture.
+		if url, err := config.DefaultRunnerDownloadURL(cfg.RunnerVersion, arch); err == nil {
+			downloadURL = url
+		}
+	}
 	return &cloudinit.Runner{
 		InstanceURL:       cfg.GiteaURL,
 		RegistrationToken: cfg.RegistrationToken,
 		Binary:            cfg.RunnerBinary,
 		InstallDir:        cfg.RunnerInstallDir,
-		DownloadURL:       cfg.RunnerDownloadURL,
+		DownloadURL:       downloadURL,
 		SHA256:            cfg.RunnerSHA256,
 		User:              cfg.RunnerUser,
 		HomeDir:           cfg.RunnerWorkDir,
@@ -158,7 +166,7 @@ func (m *Manager) GiteaConfigured() bool {
 // runnerFor builds the in-guest runner description for a profile's labels.
 // It returns nil when the VM should stay idle (no Gitea configured, no
 // labels, or job-script mode).
-func (m *Manager) runnerFor(labels []string) *cloudinit.Runner {
+func (m *Manager) runnerFor(labels []string, arch string) *cloudinit.Runner {
 	if m.cfg.JobEnabled() || len(labels) == 0 {
 		return nil
 	}
@@ -169,7 +177,7 @@ func (m *Manager) runnerFor(labels []string) *cloudinit.Runner {
 	cfg := *m.cfg
 	cfg.GiteaURL = g.URL
 	cfg.RegistrationToken = g.RegistrationToken
-	runner := runnerFromConfig(&cfg)
+	runner := runnerFromConfig(&cfg, arch)
 	runner.Labels = append([]string(nil), labels...)
 	return runner
 }
@@ -474,7 +482,7 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 		return Instance{}, err
 	}
 
-	runner := m.runnerFor(profile.Labels)
+	runner := m.runnerFor(profile.Labels, arch)
 	packages := image.Packages
 	if packages == nil {
 		packages = m.cfg.CloudInitPackages
@@ -1084,8 +1092,12 @@ func (m *Manager) NetworkExists(name string) (bool, error) {
 // RunnerFromConfig builds the in-guest runner description from the
 // configuration.  It is exported so `render` can show exactly what the guest
 // will run.
-func RunnerFromConfig(cfg *config.Config) *cloudinit.Runner {
-	return runnerFromConfig(cfg)
+func RunnerFromConfig(cfg *config.Config, arch ...string) *cloudinit.Runner {
+	guestArch := cfg.ArchForOSInfo()
+	if len(arch) > 0 && arch[0] != "" {
+		guestArch = arch[0]
+	}
+	return runnerFromConfig(cfg, guestArch)
 }
 
 // ErrInstanceNotFound is returned when a destroy request names a VM that is

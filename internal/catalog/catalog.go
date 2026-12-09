@@ -199,6 +199,10 @@ func NormalizePackages(raw []string) ([]string, error) {
 			if name == "" {
 				continue
 			}
+			// Common distro spelling: Debian/Ubuntu package is nodejs.
+			if name == "node.js" || name == "node-js" {
+				name = "nodejs"
+			}
 			if !packageNamePattern.MatchString(name) {
 				return nil, fmt.Errorf("invalid package name %q", name)
 			}

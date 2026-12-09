@@ -177,6 +177,13 @@ func TestNormalizePackages(t *testing.T) {
 	if _, err := NormalizePackages([]string{"bad package"}); err == nil {
 		t.Fatal("accepted a package name with a space")
 	}
+	aliases, err := NormalizePackages([]string{"git,node.js", "node-js"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aliases) != 2 || aliases[0] != "git" || aliases[1] != "nodejs" {
+		t.Fatalf("node aliases = %v", aliases)
+	}
 }
 
 func TestImagePackagesPersist(t *testing.T) {

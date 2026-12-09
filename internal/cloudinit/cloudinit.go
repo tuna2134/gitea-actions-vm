@@ -9,6 +9,7 @@ package cloudinit
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"text/template"
@@ -263,6 +264,9 @@ func (r *Runner) ConfigYAML() ([]byte, error) {
 func (o *Options) bootstrapScript() (string, error) {
 	if o.Runner == nil && o.JobScript == "" {
 		return "", nil
+	}
+	if o.Runner != nil && strings.TrimSpace(o.Runner.DownloadURL) == "" {
+		return "", errors.New("runner download URL is empty; set GAV_RUNNER_DOWNLOAD_URL or check the runner version/architecture")
 	}
 	funcs := template.FuncMap{"sh": shellQuote}
 	tmpl, err := template.New("bootstrap").Funcs(funcs).Parse(bootstrapTemplate)
