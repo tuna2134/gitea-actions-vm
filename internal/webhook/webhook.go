@@ -49,6 +49,9 @@ func New(controller Controller, cfg *config.Config, logger *slog.Logger) *Server
 
 // URL returns the URL to configure in Gitea.
 func (s *Server) URL() string {
+	if g := s.controller.Gitea(); g.WebhookURL != "" {
+		return g.WebhookURL
+	}
 	if s.cfg == nil {
 		return ""
 	}

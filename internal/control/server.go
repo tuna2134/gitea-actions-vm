@@ -150,7 +150,7 @@ func (s *Server) snapshot(ctx context.Context) (Snapshot, error) {
 			Sudo:              s.cfg.RunnerSudo,
 			JobScript:         s.cfg.JobEnabled(),
 			WebhookConfigured: webhookConfigured,
-			WebhookURL:        s.cfg.WebhookURL(),
+			WebhookURL:        s.manager.WebhookURL(),
 		},
 		Storage: StorageInfo{Pool: s.cfg.StoragePool, Dir: s.cfg.StorageDir},
 		Controller: ControllerInfo{
@@ -170,7 +170,7 @@ func (s *Server) snapshot(ctx context.Context) (Snapshot, error) {
 			URL:               gitea.URL,
 			Configured:        gitea.URL != "" && gitea.RegistrationToken != "",
 			WebhookConfigured: webhookConfigured,
-			WebhookURL:        s.cfg.WebhookURL(),
+			WebhookURL:        s.manager.WebhookURL(),
 		},
 	}, nil
 }
@@ -376,6 +376,9 @@ func (s *Server) UpdateGitea(ctx context.Context, req *controllerpb.JSONRequest)
 	}
 	if update.WebhookSecret != nil {
 		gitea.WebhookSecret = *update.WebhookSecret
+	}
+	if update.WebhookURL != nil {
+		gitea.WebhookURL = *update.WebhookURL
 	}
 	if err := s.manager.Catalog().UpdateGitea(gitea); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())

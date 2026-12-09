@@ -56,7 +56,7 @@ $ gitea-actions-vm serve    # 管理 UI/API
 | Gitea URL | Gitea のベース URL。**ゲストから到達できる URL**（例 `https://gitea.example.com`） |
 | ランナー登録トークン | 手順 1 でコピーした Registration Token |
 | Webhook シークレット | ランダムな文字列（Gitea 側にも同じ値を設定） |
-| Webhook URL | 表示された URL を Gitea に登録（編集不可） |
+| Webhook URL | Gitea に登録する公開 URL。空欄なら `GAV_WEBHOOK_ADDR` / `GAV_WEBHOOK_URL` から自動。編集可 |
 
 - トークン／シークレットは **空欄なら既存値を維持** します。
 - **Gitea 設定を保存** を押すと、controller の bbolt（`controller.db`）に保存されます。
@@ -75,7 +75,7 @@ Gitea のリポジトリで:
 
 | Gitea の項目 | 値 |
 | --- | --- |
-| Target URL | 管理 UI に表示された `http://<controller>:8081/webhook` |
+| Target URL | 管理 UI の Webhook URL（例 `http://<controller>:8081/webhook`） |
 | HTTP Method | `POST` |
 | POST Content Type | `application/json` |
 | Secret | 管理 UI の「Webhook シークレット」と同じ値 |
@@ -185,7 +185,7 @@ Gitea の `runs-on` と、管理 UI のプロファイルのラベルを一致�
 | Gitea の URL | Gitea URL |
 | Runners の Registration Token | ランナー登録トークン |
 | Webhook の Secret | Webhook シークレット |
-| Webhook の Target URL | 表示された Webhook URL（controller の 8081） |
+| Webhook の Target URL | UI の Webhook URL（controller の 8081 など） |
 | `runs-on` | プロファイルの Gitea ラベル |
 
 ## トラブルシューティング

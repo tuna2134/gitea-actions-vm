@@ -356,6 +356,7 @@ func TestGiteaSettings(t *testing.T) {
 		URL:               "https://gitea.example.com/",
 		RegistrationToken: " token ",
 		WebhookSecret:     " secret ",
+		WebhookURL:        "https://controller.example.com/webhook/",
 	}
 	if err := store.UpdateGitea(gitea); err != nil {
 		t.Fatal(err)
@@ -365,11 +366,15 @@ func TestGiteaSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := reloaded.Snapshot().Gitea
-	if got.URL != "https://gitea.example.com" || got.RegistrationToken != "token" || got.WebhookSecret != "secret" {
+	if got.URL != "https://gitea.example.com" || got.RegistrationToken != "token" || got.WebhookSecret != "secret" ||
+		got.WebhookURL != "https://controller.example.com/webhook" {
 		t.Fatalf("gitea = %+v", got)
 	}
 	if err := store.UpdateGitea(Gitea{URL: "not a url"}); err == nil {
 		t.Fatal("accepted an invalid Gitea URL")
+	}
+	if err := store.UpdateGitea(Gitea{WebhookURL: "ftp://example.com/webhook"}); err == nil {
+		t.Fatal("accepted an invalid webhook URL")
 	}
 }
 

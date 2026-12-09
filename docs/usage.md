@@ -166,7 +166,7 @@ Gitea 側の画面と UI 側の対応表は [gitea-integration.md](gitea-integra
 - Gitea URL
 - ランナー登録トークン（Gitea の Runners 画面で発行）
 - Webhook シークレット（ランダム文字列）
-- 表示された Webhook URL
+- Webhook URL（公開 URL。空欄なら環境変数から自動、編集可）
 
 webhook は管理 API（8080）ではなく **コントローラ専用の 8081 ポート** で受信します。
 `GAV_WEBHOOK_ADDR` で変更でき、NAT/プロキシを使う場合は `GAV_WEBHOOK_URL` に

@@ -351,7 +351,13 @@ export default function Page() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [selectedProfile, setSelectedProfile] = useState('');
   const [settingsDraft, setSettingsDraft] = useState({ mode: 'on-demand', maxVms: '10' });
-  const [giteaDraft, setGiteaDraft] = useState({ url: '', registrationToken: '', webhookSecret: '' });
+  const [giteaDraft, setGiteaDraft] = useState({
+    url: '',
+    registrationToken: '',
+    webhookSecret: '',
+    webhookUrl: '',
+  });
+  const [initialWebhookURL, setInitialWebhookURL] = useState('');
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const [tokenOpen, setTokenOpen] = useState(false);
@@ -421,9 +427,14 @@ export default function Page() {
   useEffect(() => {
     if (overview) {
       setSettingsDraft({ mode: overview.mode, maxVms: String(overview.maxVms) });
-      setGiteaDraft((current) => ({ ...current, url: overview.gitea.url }));
+      setGiteaDraft((current) => ({
+        ...current,
+        url: overview.gitea.url,
+        webhookUrl: overview.gitea.webhookUrl,
+      }));
+      setInitialWebhookURL(overview.gitea.webhookUrl);
     }
-  }, [overview?.mode, overview?.maxVms, overview?.gitea.url]);
+  }, [overview?.mode, overview?.maxVms, overview?.gitea.url, overview?.gitea.webhookUrl]);
 
   const saveToken = () => {
     const value = tokenDraft.trim();
@@ -458,6 +469,9 @@ export default function Page() {
     }
     if (giteaDraft.webhookSecret.trim()) {
       body.webhookSecret = giteaDraft.webhookSecret.trim();
+    }
+    if (giteaDraft.webhookUrl.trim() !== initialWebhookURL) {
+      body.webhookUrl = giteaDraft.webhookUrl.trim();
     }
     void runAction(
       'save-gitea',
@@ -864,7 +878,7 @@ export default function Page() {
                   <Text fontSize="sm" color={muted} mt={1}>
                     ジョブ開始時に VM を作るか、常時プールを維持するか、および最大 VM 数を設定します。
                   </Text>
-                  <SimpleGrid columns={{ base: 1, md: 3 }} gap={4} mt={4}>
+                  <SimpleGrid columns={{ base: 1, md: 2 }} gap={4} mt={4}>
                     <Field.Root>
                       <FieldLabel>モード</FieldLabel>
                       <NativeSelect.Root>
@@ -892,20 +906,6 @@ export default function Page() {
                       />
                       <Field.HelperText color={faint} fontSize="xs">
                         0 で無制限。全プロファイル合計の上限です。
-                      </Field.HelperText>
-                    </Field.Root>
-                    <Field.Root>
-                      <FieldLabel>Gitea Webhook URL</FieldLabel>
-                      <Input
-                        style={inputInline}
-                        readOnly
-                        value={overview.gitea.webhookUrl || '（GAV_WEBHOOK_ADDR 未設定）'}
-                        {...inputStyle}
-                      />
-                      <Field.HelperText color={faint} fontSize="xs">
-                        {overview.gitea.webhookConfigured
-                          ? '署名シークレット設定済み（workflow_job）'
-                          : 'Webhook シークレットが未設定です'}
                       </Field.HelperText>
                     </Field.Root>
                   </SimpleGrid>
@@ -958,12 +958,15 @@ export default function Page() {
                       <FieldLabel>Webhook URL（Gitea に登録）</FieldLabel>
                       <Input
                         style={inputInline}
-                        readOnly
-                        value={overview.gitea.webhookUrl || '（GAV_WEBHOOK_ADDR 未設定）'}
+                        id="gitea-webhook-url"
+                        placeholder="https://gitea-actions.example.com/webhook"
+                        value={giteaDraft.webhookUrl}
+                        onChange={(event) => setGiteaDraft({ ...giteaDraft, webhookUrl: event.target.value })}
                         {...inputStyle}
                       />
                       <Field.HelperText color={faint} fontSize="xs">
-                        イベント: Workflow Job / Content-Type: application/json
+                        公開 URL。空欄なら `GAV_WEBHOOK_ADDR` / `GAV_WEBHOOK_URL` から自動設定。
+                        イベントは Workflow Jobs / Content-Type: application/json。
                       </Field.HelperText>
                     </Field.Root>
                     <Field.Root>

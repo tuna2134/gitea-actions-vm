@@ -450,10 +450,11 @@ Gitea の Webhook 設定で「Workflow Job」イベントを有効にしてく�
 
 webhook は管理 API ではなく **controller（`gitea-actions-vm run`）** が
 専用ポートで待ち受けます。`serve` は webhook を受けません。
-待ち受け先は `GAV_WEBHOOK_ADDR`（既定 `127.0.0.1:8081`）、UI に出す公開 URL は
-`GAV_WEBHOOK_URL` で上書きできます。
+待ち受け先は `GAV_WEBHOOK_ADDR`（既定 `127.0.0.1:8081`）、Gitea に見せる
+公開 URL は UI の「Webhook URL」で変更できます（空欄なら `GAV_WEBHOOK_URL` または
+`GAV_WEBHOOK_ADDR` から自動生成）。
 
-UI の「概要」→「Gitea 連携」に Webhook URL と設定状態が表示されます。
+UI の「概要」→「Gitea 連携」で Webhook URL を編集・確認できます。
 
 ![Gitea 連携](docs/management-ui-gitea.png)
 
@@ -621,7 +622,7 @@ $ gitea-actions-vm serve        # 管理 UI/API（http://127.0.0.1:8080）
 | `GAV_GRPC_ADDR` | `127.0.0.1:9090` | controller の gRPC 待ち受け（`serve` が接続） |
 | `GAV_GRPC_TOKEN` | （空） | controller gRPC の共有トークン。`run`/`serve` で同じ値 |
 | `GAV_WEBHOOK_ADDR` | `127.0.0.1:8081` | controller の webhook 待ち受け（管理 API とは別ポート） |
-| `GAV_WEBHOOK_URL` | 自動 | UI に表示する公開 webhook URL（NAT/プロキシ用） |
+| `GAV_WEBHOOK_URL` | 自動 | UI の Webhook URL のフォールバック（UI で変更可） |
 
 UI では以下を操作できます。
 
@@ -634,7 +635,7 @@ UI では以下を操作できます。
   リソース・状態・IP・経過時間）を 5 秒ごとに自動更新
 - **待機キュー**（順番・ジョブ・ラベル・待機時間）の表示
 - スケジューリング設定（`on-demand` / `pool`、最大 VM 数）
-- **Gitea 連携設定**（URL、登録トークン、webhook シークレット、Webhook URL の確認）
+- **Gitea 連携設定**（URL、登録トークン、webhook シークレット、Webhook URL の編集）
 - 「Reconcile」でプールを即時補充（オンデマンドでは保留ジョブの処理）
 - `GAV_HTTP_TOKEN` 設定時のトークン入力（ブラウザの localStorage に保存）
 

@@ -134,6 +134,7 @@ type GiteaUpdate struct {
 	URL               *string `json:"url,omitempty"`
 	RegistrationToken *string `json:"registrationToken,omitempty"`
 	WebhookSecret     *string `json:"webhookSecret,omitempty"`
+	WebhookURL        *string `json:"webhookUrl,omitempty"`
 }
 
 // Snapshot is the complete controller state exchanged over gRPC.

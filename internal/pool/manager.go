@@ -134,7 +134,19 @@ func (m *Manager) Gitea() catalog.Gitea {
 	if g.WebhookSecret == "" {
 		g.WebhookSecret = m.cfg.GiteaWebhookSecret
 	}
+	if g.WebhookURL == "" {
+		g.WebhookURL = m.cfg.WebhookPublicURL
+	}
 	return g
+}
+
+// WebhookURL returns the public webhook URL shown to Gitea: the UI-managed
+// value, GAV_WEBHOOK_URL, or a URL derived from GAV_WEBHOOK_ADDR.
+func (m *Manager) WebhookURL() string {
+	if g := m.Gitea(); g.WebhookURL != "" {
+		return g.WebhookURL
+	}
+	return m.cfg.WebhookURL()
 }
 
 // GiteaConfigured reports whether a VM can register a Gitea runner.

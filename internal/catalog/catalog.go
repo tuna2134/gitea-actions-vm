@@ -94,6 +94,9 @@ type Gitea struct {
 	URL               string `json:"url,omitempty"`
 	RegistrationToken string `json:"registrationToken,omitempty"`
 	WebhookSecret     string `json:"webhookSecret,omitempty"`
+	// WebhookURL is the public URL Gitea should call.  When empty the
+	// controller derives it from GAV_WEBHOOK_ADDR / GAV_WEBHOOK_URL.
+	WebhookURL string `json:"webhookUrl,omitempty"`
 }
 
 // Catalog is the on-disk document.
@@ -117,6 +120,7 @@ func DefaultFromConfig(cfg *config.Config) Catalog {
 			URL:               cfg.GiteaURL,
 			RegistrationToken: cfg.RegistrationToken,
 			WebhookSecret:     cfg.GiteaWebhookSecret,
+			WebhookURL:        cfg.WebhookPublicURL,
 		},
 	}
 	// The UI can create the first image/profile.  GAV_BASE_IMAGE only seeds a
@@ -230,6 +234,13 @@ func (c *Catalog) Validate() error {
 	c.Gitea.URL = strings.TrimRight(strings.TrimSpace(c.Gitea.URL), "/")
 	c.Gitea.RegistrationToken = strings.TrimSpace(c.Gitea.RegistrationToken)
 	c.Gitea.WebhookSecret = strings.TrimSpace(c.Gitea.WebhookSecret)
+	c.Gitea.WebhookURL = strings.TrimRight(strings.TrimSpace(c.Gitea.WebhookURL), "/")
+	if c.Gitea.WebhookURL != "" {
+		parsed, err := url.Parse(c.Gitea.WebhookURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("gitea webhookUrl %q must be an absolute http(s) URL", c.Gitea.WebhookURL)
+		}
+	}
 	if c.Gitea.URL != "" {
 		parsed, err := url.Parse(c.Gitea.URL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
