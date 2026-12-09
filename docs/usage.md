@@ -101,11 +101,17 @@ gRPC（`GAV_GRPC_ADDR` / `GAV_GRPC_TOKEN`）で接続します。
 | OS ID | osinfo-db の short-id（例 `ubuntu24.04`, `debian12`） |
 | アーキテクチャ | `x86_64` / `aarch64` |
 | 追加パッケージ | cloud-init で導入するパッケージ。OS ごとに名前が異なる場合に指定 |
+| Docker CE | 公式 `download.docker.com` リポジトリから Docker を導入 |
+| 追加セットアップ | runner 起動前に root で実行する任意のシェル |
 
 URL の場合は `GAV_IMAGE_CACHE_DIR`（既定 `<GAV_STATE_DIR>/images`）に保存し、
 qcow2 を検証してからカタログにローカルパスを記録します。同じ URL は再ダウンロード
 しません。ダウンロードはコントローラ側で行われるため、信頼できる URL のみ登録して
 ください（上限 20 GiB）。
+
+Docker を使う場合は「Docker CE を公式リポジトリからインストールする」を
+チェックします。Debian/Ubuntu の cloud image が対象です。追加のツールは
+「追加セットアップスクリプト」に root 実行のコマンドとして書けます。
 
 `追加パッケージ` の例:
 

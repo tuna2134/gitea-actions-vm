@@ -372,11 +372,11 @@ MAC は静的 IP では `GAV_MAC_PREFIX` + IP の下位 3 オクテット（例 
 | `GAV_RUNNER_SHA256` | （空） | ダウンロードしたバイナリの SHA-256（検証する場合） |
 | `GAV_RUNNER_BINARY` | `gitea-runner` | ゲスト内の実行ファイル名 |
 | `GAV_RUNNER_INSTALL_DIR` | `/usr/local/bin` | インストール先 |
-| `GAV_RUNNER_USER` | `runner` | ジョブを実行するユーザー |
+| `GAV_RUNNER_USER` | `runner` | ジョブを実行するユーザー。`root` も指定可 |
 | `GAV_RUNNER_WORK_DIR` | `/var/lib/gitea-runner` | ランナーのホーム／作業ディレクトリ |
 | `GAV_RUNNER_TIMEOUT` | `3h` | ランナーの 1 ジョブタイムアウト |
 | `GAV_RUNNER_EPHEMERAL` | `true` | `register --ephemeral` を付ける |
-| `GAV_RUNNER_SUDO` | `true` | `runner` に NOPASSWD sudo を付与 |
+| `GAV_RUNNER_SUDO` | `true` | 非 root ランナーに NOPASSWD sudo を付与（root 指定時は無効） |
 | `GAV_RUNNER_INSECURE` | `false` | Gitea の TLS 検証をスキップ |
 | `GAV_RUNNER_DISABLE_CACHE` | `true` | ランナーのキャッシュサーバを無効化 |
 | `GAV_RUNNER_EXTRA_ARGS` | （空） | `daemon` に追加する引数 |
@@ -478,6 +478,8 @@ cloud image と **Gitea ラベルごとのリソース** を管理できます�
 | OS ID | `debian12` | osinfo-db の short-id（マシンタイプ・推奨値・virtio デバイスに使用） |
 | Arch | `x86_64` | `x86_64` / `aarch64` |
 | 追加パッケージ | `git, nodejs, jq` | cloud-init が導入するパッケージ。OS ごとに名前が異なる場合に指定。空欄なら `GAV_CLOUD_INIT_PACKAGES` の既定値 |
+| 公式インストーラ | Docker | Docker CE を `download.docker.com` の公式 apt リポジトリから導入 |
+| 追加セットアップ | （任意） | runner 起動前に root で実行するシェルスクリプト |
 
 ![イメージ管理](docs/management-ui-images.png)
 
@@ -495,7 +497,18 @@ content fingerprint 付きの libvirt ボリュームとして一度だけアッ
 ディストリ固有の `-dev` パッケージなど）をイメージ単位で指定するためのものです。
 空欄の場合は `GAV_CLOUD_INIT_PACKAGES`（既定 `git,nodejs`）が使われます。
 `node.js` / `node-js` は Debian/Ubuntu の `nodejs` に正規化されます。
-指定したパッケージは cloud-init の `packages:` として VM 起動時に apt で導入されます
+指定したパッケージは cloud-init の `packages:` として VM 起動時に apt で導入されます。
+
+### Docker をプリインストールする
+
+イメージ編集で **「Docker CE を公式リポジトリからインストールする」** を有効にすると、
+cloud-init が Debian/Ubuntu の公式 Docker apt リポジトリを追加し、
+`docker-ce`・`docker-ce-cli`・`containerd.io`・`docker-buildx-plugin`・
+`docker-compose-plugin` を導入します。非 root ランナーは `docker` グループに追加されます。
+
+追加のツールは「追加セットアップスクリプト」に root 実行のシェルとして書けます。
+Docker 公式導入の後、ランナー登録の前に実行されます。信頼できる内容だけを
+入力してください。
 （エアギャップ環境ではイメージに同梱し、空欄 + `GAV_CLOUD_INIT_PACKAGES=` にしてください）。
 
 ### プロファイル（ラベル設定）
@@ -724,6 +737,11 @@ controller に接続します。`controller.db` は controller だけが開き�
 - `GAV_RUNNER_SUDO=true`（既定）ではジョブが VM 内で root 相当の操作を
   できます。信頼できないリポジトリを実行する場合は `GAV_RUNNER_SUDO=false`
   にしてください。
+- ランナープロセス自体を root で動かす場合は `GAV_RUNNER_USER=root` を指定します。
+  この場合 cloud-init は追加ユーザーを作らず、既存の root と `/root` を使います。
+  ジョブが最初から root を前提とする場合以外は、既定の `runner` + sudo の方が
+  権限を落とせるため扱いやすいです。root 指定時は root の SSH 鍵は設定されません
+  （コンソール接続は可能）。
 - 登録トークンは cloud-init の user-data（root 専用 0700 のブートストラップ
   スクリプト）に埋め込まれ、seed ISO はゲストの root から読めます。
   ジョブは通常 `runner` ユーザーで動きますが、sudo 有効時は登録トークンに
@@ -762,7 +780,8 @@ controller に接続します。`controller.db` は controller だけが開き�
 - 1 台の VM は 1 ジョブのみ（ephemeral）。並列実行数は最大 VM 数
   （UI / `GAV_MAX_VMS`）とプロファイルの同時実行上限で決まります。
 - ランナーは Docker コンテナではなく VM 内の host モードで動作します。
-  Docker が必要なジョブは、あらかじめイメージ内に Docker を入れてください。
+  Docker が必要なジョブは、イメージ設定の「Docker CE（公式リポジトリ）」を
+  有効にするか、追加セットアップスクリプトで導入してください。
 - 静的 IP は IPv4 のみ。UEFI は使用せず BIOS で起動します。
 - コントローラは単一プロセス前提です（複数同時起動は想定していません）。
 - `GAV_STATE_DIR` を削除すると既存 VM の管理情報が失われ、管理外の VM として

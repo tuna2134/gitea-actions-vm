@@ -102,6 +102,10 @@ func New(cfg *config.Config, logger *slog.Logger) (*Manager, error) {
 }
 
 func runnerFromConfig(cfg *config.Config, arch string) *cloudinit.Runner {
+	homeDir := cfg.RunnerWorkDir
+	if cfg.RunnerUser == "root" {
+		homeDir = "/root"
+	}
 	downloadURL := cfg.RunnerDownloadURL
 	if downloadURL == "" {
 		// The UI-managed Gitea settings do not populate the environment-backed
@@ -118,7 +122,7 @@ func runnerFromConfig(cfg *config.Config, arch string) *cloudinit.Runner {
 		DownloadURL:       downloadURL,
 		SHA256:            cfg.RunnerSHA256,
 		User:              cfg.RunnerUser,
-		HomeDir:           cfg.RunnerWorkDir,
+		HomeDir:           homeDir,
 		WorkDir:           cfg.RunnerWorkDir,
 		Labels:            cfg.RunnerLabels,
 		Timeout:           cfg.RunnerTimeout,
@@ -487,7 +491,7 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	if packages == nil {
 		packages = m.cfg.CloudInitPackages
 	}
-	files, err := m.seedFiles(name, uuid, net, address, mac, runner, packages)
+	files, err := m.seedFiles(name, uuid, net, address, mac, runner, packages, image.Installers, image.SetupScript)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -574,7 +578,7 @@ func (m *Manager) createLocked(ctx context.Context, profile catalog.Profile, job
 	return inst, nil
 }
 
-func (m *Manager) seedFiles(name, uuid string, net ProfileNetwork, address, mac string, runner *cloudinit.Runner, packages []string) (map[string][]byte, error) {
+func (m *Manager) seedFiles(name, uuid string, net ProfileNetwork, address, mac string, runner *cloudinit.Runner, packages, installers []string, setupScript string) (map[string][]byte, error) {
 	opts := &cloudinit.Options{
 		Hostname:      name,
 		InstanceID:    "gav-" + uuid,
@@ -589,6 +593,8 @@ func (m *Manager) seedFiles(name, uuid string, net ProfileNetwork, address, mac 
 		DebugHold:     m.cfg.DebugHold,
 		Packages:      packages,
 		PackageUpdate: m.cfg.CloudInitPackageUpdate,
+		Installers:    installers,
+		SetupScript:   setupScript,
 	}
 	if m.cfg.JobEnabled() {
 		opts.JobScript = m.cfg.JobScriptContent

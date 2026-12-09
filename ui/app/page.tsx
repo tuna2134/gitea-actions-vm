@@ -18,6 +18,7 @@ import {
   SimpleGrid,
   Spinner,
   Stat,
+  Textarea,
   Table,
   Tabs,
   Text,
@@ -36,6 +37,8 @@ type Image = {
   osId: string;
   arch: string;
   packages: string[];
+  installers?: string[];
+  setupScript?: string;
 };
 
 type Profile = {
@@ -131,6 +134,8 @@ type ImageDraft = {
   osId: string;
   arch: string;
   packages: string;
+  docker: boolean;
+  setupScript: string;
 };
 
 type ProfileDraft = {
@@ -163,6 +168,8 @@ const emptyImageDraft = (): ImageDraft => ({
   osId: '',
   arch: 'x86_64',
   packages: '',
+  docker: false,
+  setupScript: '',
 });
 
 const emptyProfileDraft = (): ProfileDraft => ({
@@ -532,6 +539,8 @@ export default function Page() {
       osId: image.osId,
       arch: image.arch || 'x86_64',
       packages: (image.packages ?? []).join(', '),
+      docker: (image.installers ?? []).includes('docker'),
+      setupScript: image.setupScript ?? '',
     });
     setImageOpen(true);
   };
@@ -562,6 +571,8 @@ export default function Page() {
             osId,
             arch: imageDraft.arch,
             ...(packages.length ? { packages } : {}),
+            installers: imageDraft.docker ? ['docker'] : [],
+            ...(imageDraft.setupScript.trim() ? { setupScript: imageDraft.setupScript.trim() } : {}),
           }),
         }),
       editingImage ? 'イメージを更新しました' : 'イメージを追加しました',
@@ -1249,13 +1260,21 @@ export default function Page() {
                             {image.osId} / {image.arch}
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)">
-                            {(image.packages ?? []).length ? (
-                              <Labels labels={image.packages ?? []} />
-                            ) : (
-                              <Text fontSize="xs" color={faint}>
-                                既定（GAV_CLOUD_INIT_PACKAGES）
-                              </Text>
-                            )}
+                            <HStack gap={1} wrap="wrap">
+                              {(image.packages ?? []).length ? (
+                                <Labels labels={image.packages ?? []} />
+                              ) : (
+                                <Text fontSize="xs" color={faint}>
+                                  既定（GAV_CLOUD_INIT_PACKAGES）
+                                </Text>
+                              )}
+                              {(image.installers ?? []).includes('docker') && (
+                                <Badge colorPalette="blue" variant="subtle">Docker</Badge>
+                              )}
+                              {image.setupScript ? (
+                                <Badge colorPalette="purple" variant="subtle">setup</Badge>
+                              ) : null}
+                            </HStack>
                           </Table.Cell>
                           <Table.Cell borderColor="rgba(255,255,255,0.08)" textAlign="end">
                             <HStack justify="flex-end" gap={1}>
@@ -1558,6 +1577,45 @@ export default function Page() {
                     （例: Debian/Ubuntu は `libvirt-dev`、RHEL/Fedora は `libvirt-devel`、
                     `libssl-dev` / `openssl-devel` など）。空欄なら
                     `GAV_CLOUD_INIT_PACKAGES` の既定値（git, nodejs）を使います。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <Checkbox.Root
+                    checked={imageDraft.docker}
+                    onCheckedChange={(details) =>
+                      setImageDraft({ ...imageDraft, docker: details.checked === true })
+                    }
+                  >
+                    <Checkbox.HiddenInput />
+                    <Checkbox.Control>
+                      <Checkbox.Indicator />
+                    </Checkbox.Control>
+                    <Checkbox.Label color="#f7fafc">
+                      Docker CE を公式リポジトリからインストールする
+                    </Checkbox.Label>
+                  </Checkbox.Root>
+                  <Field.HelperText color={faint} fontSize="xs">
+                    Debian/Ubuntu の cloud image 向け。download.docker.com の公式 apt
+                    リポジトリを使い、docker-ce / buildx / compose plugin を導入します。
+                    非 root ランナーは docker グループに追加されます。
+                  </Field.HelperText>
+                </Field.Root>
+                <Field.Root gridColumn={{ md: 'span 2' }}>
+                  <FieldLabel>追加セットアップスクリプト（任意・root 実行）</FieldLabel>
+                  <Textarea
+                    id="image-setup-script"
+                    placeholder={'apt-get install -y jq\n# 例: curl -fsSL https://example.com/setup.sh | sh'}
+                    value={imageDraft.setupScript}
+                    onChange={(event) => setImageDraft({ ...imageDraft, setupScript: event.target.value })}
+                    rows={4}
+                    fontFamily="mono"
+                    fontSize="sm"
+                    {...inputStyle}
+                  />
+                  <Field.HelperText color={faint} fontSize="xs">
+                    cloud-init の runcmd として runner 起動前に root で実行されます。
+                    信頼できる内容だけを入力してください。Docker 公式導入の後、
+                    ランナー登録の前に実行されます。
                   </Field.HelperText>
                 </Field.Root>
               </SimpleGrid>

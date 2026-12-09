@@ -431,3 +431,19 @@ func TestOpenBoltImportsLegacyJSON(t *testing.T) {
 		t.Fatalf("catalog after removing legacy = %+v", reopened.Snapshot())
 	}
 }
+
+func TestNormalizeInstallers(t *testing.T) {
+	got, err := NormalizeInstallers([]string{" Docker ", "docker", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "docker" {
+		t.Fatalf("installers = %v", got)
+	}
+	if _, err := NormalizeInstallers([]string{"nvidia"}); err == nil {
+		t.Fatal("accepted an unsupported installer")
+	}
+	if got, err := NormalizeInstallers(nil); err != nil || got != nil {
+		t.Fatalf("nil installers = %v, %v", got, err)
+	}
+}

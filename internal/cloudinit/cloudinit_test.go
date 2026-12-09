@@ -352,3 +352,110 @@ func TestUserDataUsesHomedirKey(t *testing.T) {
 		t.Fatalf("user still has the invalid 'home' key: %+v", doc.Users[0])
 	}
 }
+
+func TestUserDataUsesConfiguredRunnerUser(t *testing.T) {
+	opts := testOptions()
+	opts.Runner.User = "ci"
+	opts.Runner.HomeDir = "/home/ci"
+	data, err := opts.UserData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Users []map[string]any `yaml:"users"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Users) != 1 || doc.Users[0]["name"] != "ci" || doc.Users[0]["homedir"] != "/home/ci" {
+		t.Fatalf("users = %+v", doc.Users)
+	}
+}
+
+func TestUserDataRootRunnerUsesExistingRoot(t *testing.T) {
+	opts := testOptions()
+	opts.Runner.User = "root"
+	opts.Runner.HomeDir = "/root"
+	data, err := opts.UserData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Users []map[string]any `yaml:"users"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Users) != 0 {
+		t.Fatalf("root runner should not create a user: %+v", doc.Users)
+	}
+	script, err := opts.bootstrapScript()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(script, `if [ "$RUNNER_USER" = "root" ]`) {
+		t.Fatal("bootstrap does not run the root user directly")
+	}
+	if !strings.Contains(script, `if [ "$RUNNER_USER" != "root" ]`) {
+		t.Fatal("bootstrap does not guard the home directory chmod")
+	}
+}
+
+func TestDockerInstallerAndSetupScript(t *testing.T) {
+	opts := testOptions()
+	opts.Packages = []string{"git", "nodejs"}
+	opts.Installers = []string{"docker"}
+	opts.SetupScript = "echo custom-setup"
+	data, err := opts.UserData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := parseCloudConfig(t, data)
+	pkgs, ok := cc["packages"].([]any)
+	if !ok {
+		t.Fatalf("packages = %v", cc["packages"])
+	}
+	foundCurl := false
+	for _, pkg := range pkgs {
+		if pkg == "curl" {
+			foundCurl = true
+		}
+	}
+	if !foundCurl {
+		t.Fatalf("docker installer did not add curl: %v", pkgs)
+	}
+	run, ok := cc["runcmd"].([]any)
+	if !ok {
+		t.Fatalf("runcmd = %v", cc["runcmd"])
+	}
+	var dockerAt, setupAt, bootstrapAt = -1, -1, -1
+	for i, raw := range run {
+		text, _ := raw.(string)
+		switch {
+		case strings.Contains(text, "download.docker.com"):
+			dockerAt = i
+			for _, needle := range []string{"docker-ce", "usermod -aG docker", "'runner'"} {
+				if !strings.Contains(text, needle) {
+					t.Fatalf("docker script missing %q:\n%s", needle, text)
+				}
+			}
+		case text == "echo custom-setup":
+			setupAt = i
+		case strings.Contains(text, "/usr/local/sbin/gav-bootstrap"):
+			bootstrapAt = i
+		}
+	}
+	if dockerAt < 0 || setupAt < 0 || bootstrapAt < 0 || !(dockerAt < setupAt && setupAt < bootstrapAt) {
+		t.Fatalf("unexpected runcmd order: docker=%d setup=%d bootstrap=%d", dockerAt, setupAt, bootstrapAt)
+	}
+
+	opts.Runner.User = "root"
+	opts.Runner.HomeDir = "/root"
+	data, err = opts.UserData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "usermod -aG docker") {
+		t.Fatal("root runner should not be added to the docker group")
+	}
+}

@@ -67,6 +67,10 @@ type Options struct {
 	// (for example git, which the runner needs to fetch actions).
 	Packages      []string
 	PackageUpdate bool
+	// Installers are official third-party installers (currently docker).
+	Installers []string
+	// SetupScript is an optional root shell snippet run before bootstrap.
+	SetupScript string
 
 	// JobScript is run inside the guest as the runner user instead of a
 	// Gitea runner.  It is used by the integration tests and for one-off
@@ -163,21 +167,18 @@ func (o *Options) NetworkConfig() ([]byte, error) {
 // script are configured the document only creates the user and network; the
 // VM then stays up for manual work.
 func (o *Options) UserData() ([]byte, error) {
+	runnerName := "runner"
 	runnerHome := "/var/lib/gitea-runner"
-	if o.Runner != nil && o.Runner.HomeDir != "" {
-		runnerHome = o.Runner.HomeDir
+	if o.Runner != nil {
+		if o.Runner.User != "" {
+			runnerName = o.Runner.User
+		}
+		if o.Runner.HomeDir != "" {
+			runnerHome = o.Runner.HomeDir
+		}
 	}
-	runnerUser := cloudUser{
-		Name:              "runner",
-		Home:              runnerHome,
-		Gecos:             "Gitea Actions runner",
-		Shell:             "/bin/bash",
-		LockPasswd:        true,
-		SSHAuthorizedKeys: o.SSHKeys,
-	}
-	if o.RunnerSudo {
-		runnerUser.Groups = []string{"sudo"}
-		runnerUser.Sudo = "ALL=(ALL) NOPASSWD:ALL"
+	if runnerName == "root" && (o.Runner == nil || o.Runner.HomeDir == "") {
+		runnerHome = "/root"
 	}
 
 	cc := cloudConfig{
@@ -187,7 +188,24 @@ func (o *Options) UserData() ([]byte, error) {
 		PackageUpdate:     o.PackageUpdate,
 		Packages:          o.Packages,
 		SSHAuthorizedKeys: o.SSHKeys,
-		Users:             []cloudUser{runnerUser},
+	}
+	// root already exists in the cloud image.  Creating it through cloud-init
+	// would change /root and root's SSH policy, so only create a non-root
+	// runner account.
+	if runnerName != "root" {
+		runnerUser := cloudUser{
+			Name:              runnerName,
+			Home:              runnerHome,
+			Gecos:             "Gitea Actions runner",
+			Shell:             "/bin/bash",
+			LockPasswd:        true,
+			SSHAuthorizedKeys: o.SSHKeys,
+		}
+		if o.RunnerSudo {
+			runnerUser.Groups = []string{"sudo"}
+			runnerUser.Sudo = "ALL=(ALL) NOPASSWD:ALL"
+		}
+		cc.Users = []cloudUser{runnerUser}
 	}
 
 	if o.Runner != nil && o.JobScript == "" {
@@ -200,6 +218,14 @@ func (o *Options) UserData() ([]byte, error) {
 			Permissions: "0644",
 			Content:     string(config),
 		})
+	}
+
+	if hasInstaller(o.Installers, "docker") {
+		cc.Packages = appendPackage(cc.Packages, "curl")
+		cc.RunCmd = append(cc.RunCmd, dockerInstallScript(runnerName))
+	}
+	if strings.TrimSpace(o.SetupScript) != "" {
+		cc.RunCmd = append(cc.RunCmd, o.SetupScript)
 	}
 
 	if o.Runner != nil || o.JobScript != "" {
@@ -303,6 +329,50 @@ func (o *Options) bootstrapScript() (string, error) {
 		return "", err
 	}
 	return out.String(), nil
+}
+
+func hasInstaller(installers []string, name string) bool {
+	for _, installer := range installers {
+		if strings.EqualFold(strings.TrimSpace(installer), name) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendPackage(packages []string, name string) []string {
+	for _, pkg := range packages {
+		if pkg == name {
+			return packages
+		}
+	}
+	return append(packages, name)
+}
+
+// dockerInstallScript installs Docker CE from Docker's official apt
+// repository.  It supports Debian and Ubuntu cloud images.
+func dockerInstallScript(user string) string {
+	group := ""
+	if user != "" && user != "root" {
+		group = "usermod -aG docker " + shellQuote(user)
+	}
+	return fmt.Sprintf(`set -eu
+. /etc/os-release
+case "${ID:-}" in
+  debian|ubuntu) ;;
+  *)
+    echo "[gav] Docker official repository supports Debian/Ubuntu (found ${ID:-unknown})" >&2
+    exit 1
+    ;;
+esac
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
+%s`, group)
 }
 
 // shellQuote wraps s in single quotes for safe interpolation into bash.
@@ -480,7 +550,9 @@ RUNNER_EXTRA_ARGS={{sh .Runner.ExtraArgs}}
 
 mkdir -p "$RUNNER_HOME"
 chown "$RUNNER_USER:$RUNNER_USER" "$RUNNER_HOME" 2>/dev/null || true
-chmod 0750 "$RUNNER_HOME" 2>/dev/null || true
+if [ "$RUNNER_USER" != "root" ]; then
+  chmod 0750 "$RUNNER_HOME" 2>/dev/null || true
+fi
 
 download_runner() {
   local url="$1" dest="$2" tmp="${2}.download"
@@ -534,7 +606,11 @@ if [ -n "$RUNNER_SHA256" ]; then
 fi
 
 run_as_runner() {
-  runuser -u "$RUNNER_USER" -- env HOME="$RUNNER_HOME" "$@"
+  if [ "$RUNNER_USER" = "root" ]; then
+    env HOME="$RUNNER_HOME" "$@"
+  else
+    runuser -u "$RUNNER_USER" -- env HOME="$RUNNER_HOME" "$@"
+  fi
 }
 
 echo "[gav] registering runner ${RUNNER_NAME} with ${INSTANCE_URL}"

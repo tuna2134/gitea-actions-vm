@@ -63,6 +63,12 @@ type Image struct {
 	// (for example nodejs vs node, or git vs git-core).  A nil list falls
 	// back to GAV_CLOUD_INIT_PACKAGES.
 	Packages []string `json:"packages,omitempty"`
+	// Installers are official third-party installers run during cloud-init.
+	// Currently "docker" installs Docker CE from download.docker.com.
+	Installers []string `json:"installers,omitempty"`
+	// SetupScript is an optional root shell snippet run before the runner
+	// starts.  It is image-specific and intentionally unrestricted.
+	SetupScript string `json:"setupScript,omitempty"`
 }
 
 // Profile is a runner class: Gitea labels plus the image and VM size used for
@@ -294,6 +300,15 @@ func (c *Catalog) Validate() error {
 			return fmt.Errorf("image %q: %w", image.ID, err)
 		}
 		image.Packages = packages
+		installers, err := NormalizeInstallers(image.Installers)
+		if err != nil {
+			return fmt.Errorf("image %q: %w", image.ID, err)
+		}
+		image.Installers = installers
+		image.SetupScript = strings.TrimSpace(image.SetupScript)
+		if len(image.SetupScript) > 64<<10 {
+			return fmt.Errorf("image %q: setupScript is too large", image.ID)
+		}
 	}
 
 	seenProfiles := map[string]struct{}{}
@@ -706,6 +721,30 @@ func compactStrings(in []string) []string {
 	return out
 }
 
+// NormalizeInstallers validates the supported official installers.
+func NormalizeInstallers(raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := map[string]struct{}{}
+	for _, value := range raw {
+		name := strings.ToLower(strings.TrimSpace(value))
+		if name == "" {
+			continue
+		}
+		if name != "docker" {
+			return nil, fmt.Errorf("unsupported installer %q (supported: docker)", value)
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func cloneStrings(in []string) []string {
 	if in == nil {
 		return nil
@@ -721,6 +760,7 @@ func clone(c Catalog) Catalog {
 	for i := range c.Images {
 		image := c.Images[i]
 		image.Packages = cloneStrings(image.Packages)
+		image.Installers = cloneStrings(image.Installers)
 		out.Images[i] = image
 	}
 	out.Profiles = make([]Profile, 0, len(c.Profiles))
