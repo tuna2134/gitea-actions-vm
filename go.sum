@@ -37,6 +37,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/tuna2134/osinfo-go v0.0.0-20261208123211-cfdabf11d3db h1:h+oLfNb/zA+p4pMf1c2yl1RC3H/69yAorP68whNwKJ0=
 github.com/tuna2134/osinfo-go v0.0.0-20261208123211-cfdabf11d3db/go.mod h1:AWdhPdX63hbVE0fT6RueGG5KJNDELxyGBmY5cNFHWjs=
+github.com/tuna2134/osinfo-go v0.0.0-20261210005726-ac35c11efbab h1:d2AzMSOy/mra5DLG/Ryd0ITvQ5SheNMw6p6ncancXXM=
+github.com/tuna2134/osinfo-go v0.0.0-20261210005726-ac35c11efbab/go.mod h1:AWdhPdX63hbVE0fT6RueGG5KJNDELxyGBmY5cNFHWjs=
 github.com/ulikunitz/xz v0.5.18 h1:N5hrSL8tezzRkkJpxFtrPuyyHI18rRDtjN/lbDhuKT0=
 github.com/ulikunitz/xz v0.5.18/go.mod h1:H9Rt/W6/Qj27PGauhQc6nfCDy7vHpzsOThBSaYDoEhw=
 go.etcd.io/bbolt v1.5.1 h1:v4da8N7R61m6hI4G2EsIU+ulvUSwtYwH9KYUuQZMX+U=
