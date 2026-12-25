@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.11
 
 require (
-	github.com/diskfs/go-diskfs v1.9.5
+	github.com/diskfs/go-diskfs v1.9.6
 	github.com/tuna2134/osinfo-go v0.0.0-20261208123211-cfdabf11d3db
 	go.etcd.io/bbolt v1.5.1
 	google.golang.org/grpc v1.85.0
